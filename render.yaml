@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: reddit-telegram-bot
+    runtime: docker
+    plan: free
+    dockerfilePath: ./reddit-to-telegram/Dockerfile
+    dockerContext: ./reddit-to-telegram
+    healthCheckPath: /health
+    envVars:
+      # Secrets
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      # Subreddits: comma list, all sent to DEFAULT_CHAT_ID unless written as name=@otherchat
+      - key: DEFAULT_CHAT_ID
+        sync: false
+      - key: SUBREDDITS
+        sync: false
+      # Optional login cookie for Old Reddit (store as a secret; never commit the value)
+      - key: REDDIT_SESSION_COOKIE
+        sync: false
+      # Tuning (all optional)
+      - key: SORT
+        value: new
+      - key: POST_LIMIT
+        value: "12"
+      - key: POLL_INTERVAL_SECS
+        value: "900"
+      - key: SELF_PING_INTERVAL_SECS
+        value: "600"
+      - key: MEDIA_ONLY
+        value: "true"
+      - key: SPOILER_MODE
+        value: mark

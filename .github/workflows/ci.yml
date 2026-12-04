@@ -1,0 +1,49 @@
+name: Monorepo CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  x-python:
+    name: X forwarder (Python)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        working-directory: x-to-telegram
+        run: python -m pip install -r requirements.txt
+      - name: Compile Python source
+        working-directory: x-to-telegram
+        run: python -m py_compile x_to_telegram.py
+
+  reddit-rust:
+    name: Reddit forwarder (Rust)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.88.0
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: reddit-to-telegram -> target
+      - name: Run tests
+        working-directory: reddit-to-telegram
+        run: cargo test --locked
+      - name: Build release binary
+        working-directory: reddit-to-telegram
+        run: cargo build --release --locked
