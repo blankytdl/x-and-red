@@ -3,8 +3,7 @@ services:
     name: reddit-telegram-bot
     runtime: docker
     plan: free
-    dockerfilePath: ./reddit-to-telegram/Dockerfile
-    dockerContext: ./reddit-to-telegram
+    dockerfilePath: ./Dockerfile
     healthCheckPath: /health
     envVars:
       # Secrets

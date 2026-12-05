@@ -1,0 +1,66 @@
+name: Altare build
+
+# Builds BOTH engines inside Debian 12 (bookworm) so the binaries also run on panel hosts with an older
+# glibc than ubuntu-latest, and bundles everything the server needs into one artifact:
+#   reddit-telegram-bot, x-telegram-bot, lightpanda (pinned + checksum-verified), launcher.py, .env.example
+# Run it manually (Actions -> Altare build -> Run workflow), download the artifact, upload its files to Altare.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  LIGHTPANDA_VERSION: "1.0.3"
+  LIGHTPANDA_SHA256: "53eb34da09159dcf8f04865dbfe3e63e9a652062684495aa7ced5ddd7c82e8b0"
+  LIGHTPANDA_ASSET: "lightpanda-x86_64-linux"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: rust:1.89-bookworm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Lightpanda (pinned, checksum verified)
+        run: |
+          curl -fsSL -o lightpanda "https://github.com/lightpanda-io/browser/releases/download/${LIGHTPANDA_VERSION}/${LIGHTPANDA_ASSET}"
+          echo "${LIGHTPANDA_SHA256}  lightpanda" | sha256sum -c -
+          chmod +x lightpanda
+          echo "LIGHTPANDA_BIN=$PWD/lightpanda" >> "$GITHUB_ENV"
+
+      - name: Test Reddit engine
+        working-directory: reddit
+        run: cargo test --locked
+
+      - name: Test X engine
+        working-directory: x
+        run: cargo test --locked
+
+      - name: Build Reddit engine
+        working-directory: reddit
+        run: cargo build --release --locked
+
+      - name: Build X engine
+        working-directory: x
+        run: cargo build --release --locked
+
+      - name: Check the launcher
+        run: python3 -m py_compile launcher.py
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp reddit/target/release/reddit-telegram-bot dist/
+          cp x/target/release/x-telegram-bot dist/
+          cp lightpanda dist/
+          cp launcher.py .env.example README.md dist/
+          chmod +x dist/reddit-telegram-bot dist/x-telegram-bot dist/lightpanda
+          ( cd dist && sha256sum reddit-telegram-bot x-telegram-bot lightpanda launcher.py > SHA256SUMS )
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: telegram-forwarder-altare-linux-x86_64
+          path: dist/

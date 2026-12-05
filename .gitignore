@@ -1,27 +1,9 @@
-# Local secrets and environment files
-**/.env
-**/.env.*
-!**/.env.example
-
-# Python
-**/__pycache__/
-*.py[cod]
-**/.venv/
-**/venv/
-
-# Rust
-**/target/
-
-# Runtime state, logs, and temporary files
-**/state.json
-**/seen_posts.json
-**/data/
-**/logs/
-**/tmp/
-**/temp/
-**/cache/
+target/
+.env
 *.log
-*.db
-*.sqlite
-*.sqlite3
-verify-report.txt
+*.log.1
+data/
+logs/
+tmp/
+__pycache__/
+dist/
