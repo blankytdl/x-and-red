@@ -1,0 +1,33 @@
+name: Verify temporary archive transfer
+on:
+  push:
+    branches: [archive-transfer-test]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reassemble and validate archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat .transfer/part* | base64 -d > /tmp/tg-forwarder.tar.xz
+          xz -t /tmp/tg-forwarder.tar.xz
+          tar -tJf /tmp/tg-forwarder.tar.xz > /tmp/archive-files.txt
+          echo "Archive byte size: $(stat -c %s /tmp/tg-forwarder.tar.xz)"
+          echo "File entries: $(wc -l < /tmp/archive-files.txt)"
+          head -10 /tmp/archive-files.txt
+          echo "---"
+          tail -10 /tmp/archive-files.txt
+          python - <<'PY'
+          from pathlib import PurePosixPath
+          paths=[x.strip() for x in open('/tmp/archive-files.txt') if x.strip()]
+          assert len(paths)==60, f"expected 60 zip-style entries (49 files + dirs), got {len(paths)}"
+          assert all(not PurePosixPath(p).is_absolute() and '..' not in PurePosixPath(p).parts for p in paths)
+          files=[p for p in paths if not p.endswith('/')]
+          assert len(files)==49, f"expected 49 files, got {len(files)}"
+          assert all(p.startswith('tg-forwarder/') for p in files)
+          print("Validated 49 files under tg-forwarder/")
+          PY
