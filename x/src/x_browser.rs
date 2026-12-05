@@ -189,7 +189,14 @@ impl Browser {
         let mut cmd = Command::new(&self.s.bin);
         match self.s.kind {
             BrowserKind::Lightpanda => {
-                cmd.arg("serve").arg("--host").arg("127.0.0.1").arg("--port").arg(self.s.port.to_string());
+                cmd.arg("serve")
+                    .arg("--host")
+                    .arg("127.0.0.1")
+                    .arg("--port")
+                    .arg(self.s.port.to_string())
+                    // X's current web app relies on dedicated workers and embedded frames.
+                    // Lightpanda disables both resource types by default; enable them for timeline hydration.
+                    .args(["--load-resources", "worker", "--load-resources", "iframe"]);
             }
             BrowserKind::Chromium => {
                 cmd.args(["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--remote-debugging-address=127.0.0.1"])

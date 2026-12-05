@@ -339,6 +339,9 @@ impl Browser {
                 .arg("127.0.0.1")
                 .arg("--port")
                 .arg(self.s.port.to_string())
+                // Reddit's gallery and client-side post pages can use workers and embedded frames.
+                // Lightpanda disables these resource types by default.
+                .args(["--load-resources", "worker", "--load-resources", "iframe"])
                 .args(&self.s.extra_args)
                 .env("LIGHTPANDA_DISABLE_TELEMETRY", "true")
                 .stdin(Stdio::null())
