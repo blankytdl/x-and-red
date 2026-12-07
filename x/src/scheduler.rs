@@ -14,6 +14,13 @@ use tokio::time::{sleep, timeout, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+fn cycle_source_totals(account_sources: usize, account_failures: usize, for_you_attempted: bool, for_you_failed: bool) -> (usize, usize) {
+    (
+        account_sources + if for_you_attempted { 1 } else { 0 },
+        account_failures + if for_you_failed { 1 } else { 0 },
+    )
+}
+
 pub fn next_penalty(prev: Duration) -> Duration {
     if prev.is_zero() {
         Duration::from_secs(300)
@@ -133,6 +140,8 @@ impl Scheduler {
         let started = Instant::now();
         let first = self.next_account; // fixed for this cycle; next_account moves while we loop
         let (mut attempted, mut failed, mut longest) = (0usize, 0usize, Duration::ZERO);
+        // For-you is a real source too, but its retry/backoff is independent of account RSS feeds.
+        let (mut for_you_attempted, mut for_you_failed) = (false, false);
         for k in 0..n {
             if self.token.is_cancelled() {
                 break;
@@ -166,12 +175,14 @@ impl Scheduler {
                 }
                 _ => {
                     self.health.beat(0);
+                    for_you_attempted = true;
                     match self.process_for_you().await {
                         Ok(()) => {
                             self.fy_backoff = Duration::ZERO;
                             self.fy_next_try = None;
                         }
                         Err(e) => {
+                            for_you_failed = true;
                             self.fy_backoff = next_penalty(self.fy_backoff);
                             self.fy_next_try = Some(Instant::now() + self.fy_backoff);
                             warn!(backoff_secs = self.fy_backoff.as_secs(), "For you feed failed: {e:#}");
@@ -185,7 +196,8 @@ impl Scheduler {
         // Every account feed failed: the RSS instances are probably down or blocking us, so back off.
         // (The For-you source has its own backoff above and must not slow the account feeds.)
         self.penalty = if attempted > 0 && failed == attempted { next_penalty(self.penalty) } else { Duration::ZERO };
-        info!(sources = attempted, failures = failed, secs = started.elapsed().as_secs(), "cycle summary");
+        let (sources, failures) = cycle_source_totals(attempted, failed, for_you_attempted, for_you_failed);
+        info!(sources, failures, secs = started.elapsed().as_secs(), "cycle summary");
     }
 
     fn mark_seen(&mut self, chat: &str, id: &str) {
@@ -798,6 +810,14 @@ mod tests {
         let state = tmp(name);
         let sched = build(&m, &state, &all).await;
         Env { m, sched, state }
+    }
+
+    #[test]
+    fn cycle_summary_counts_for_you_as_a_source() {
+        assert_eq!(cycle_source_totals(0, 0, true, false), (1, 0));
+        assert_eq!(cycle_source_totals(0, 0, true, true), (1, 1));
+        assert_eq!(cycle_source_totals(3, 2, true, false), (4, 2));
+        assert_eq!(cycle_source_totals(3, 2, false, false), (3, 2));
     }
 
     #[tokio::test]
