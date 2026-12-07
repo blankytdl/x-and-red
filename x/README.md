@@ -17,7 +17,7 @@ In both cases each post's text, likes and media come from the free FxEmbed API, 
 to find post ids. That keeps the page-scraping code tiny.
 
 > **Status: tested against a fake X, never against the real one.** 66 automated tests pass, including
-> ones that drive the **real Lightpanda 1.0.3** against a fake x.com page that renders its timeline with
+> ones that drive the **real Lightpanda 1.0.7** against a fake x.com page that renders its timeline with
 > JavaScript after a delay, swaps the list while scrolling (like X's virtualised timeline), opens on the
 > Following tab, shows ads, a login wall and an error page, and checks that your cookies reach the page.
 > Also tested: about 230,000 random inputs thrown at every parser (no panics), recovery after a browser fetch is cancelled mid-flight, and end-to-end flows against fake RSS / FxEmbed / Telegram / GitHub servers, and the real
@@ -101,6 +101,7 @@ CI (`.github/workflows/rust-ci.yml`) downloads the pinned Lightpanda and runs al
 | `X is showing its login page` | Cookies missing, wrong or expired: log in again and copy fresh ones |
 | `the timeline did not render in time` | The browser can't run X's JavaScript or X is blocking it: see limitations |
 | `X returned an error page` / `Rate limit exceeded` | X-side problem: the bot backs off |
+| `api.x.com/1.1/account/settings.json HTTP-404 codes:[34]` in Lightpanda output | X's own page is requesting a legacy settings endpoint that returns 404; this is not a bot feed request. It is non-fatal when the For-you page still renders and posts are extracted. |
 | `For you page rendered but no posts were found` | X's layout changed |
 | `cannot start browser` | `BROWSER_BIN` path is wrong |
 | `all RSS sources failed` | Add more `RSS_SOURCES` or self-host |
