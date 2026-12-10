@@ -53,6 +53,7 @@ Locally you also need the Lightpanda binary (`BROWSER_BIN`); the Docker image in
 - The "seen" memory is sized automatically so it always covers the age window (an evicted id would otherwise be re-sent); `SEEN_CAP` can only raise it.
 - Remembers what it sent (per channel) in a local file plus a backup on a GitHub branch. Failures are sorted into two kinds. *Temporary* ones (network errors, 5xx, Telegram flood limits / 429, FxEmbed outages) keep the order, stop the cycle for that source and are retried for up to 10 cycles, so an outage doesn't lose posts. *Permanent* ones (Telegram 4xx, a 404 media file) don't hold up the other posts and are given up after 3 cycles.
 - If every account feed fails (RSS instances down or blocking) it backs off 5 min, doubling up to 1 h. The For-you source backs off on its own the same way after a login wall, X error or timeout, so a bad cookie is not retried every cycle and the account feeds are not slowed down. Both recover by themselves.
+- **Freeze protection:** X log writes use a bounded queue so a blocked panel console or disk cannot stall the single-thread async runtime. Browser startup, CDP connection, full For-you fetches and HTTP requests have deadlines. The scheduler reports progress during polling and idle waits; an independent OS-thread watchdog exits with code 70 after `WATCHDOG_SECS` without progress (default 900), and the launcher restarts the X engine.
 
 ## Settings
 See `.env.example` for everything with defaults. The important ones:
@@ -61,6 +62,7 @@ See `.env.example` for everything with defaults. The important ones:
 |---|---|
 | `TELEGRAM_BOT_TOKEN`, `DEFAULT_CHAT_ID` | Required |
 | `FOR_YOU`, `X_AUTH_TOKEN`, `X_CT0` | Enable the For you feed and give it the login cookies |
+| `XB_FOR_YOU` | X-only override; this takes precedence over shared `FOR_YOU` when running through `launcher.py` |
 | `FOR_YOU_CHAT_ID` | Send For you posts to a different channel |
 | `FOR_YOU_MAX_NEW` | Max For-you posts examined per cycle (default 40); posts waiting for `MIN_LIKES` don't count |
 | `X_ACCOUNTS` | `NASA,SpaceX,esa=@otherchannel` |
@@ -84,7 +86,7 @@ cargo test --locked                       # browser tests are skipped unless LIG
 LIGHTPANDA_BIN=/path/to/lightpanda cargo test --locked   # includes the real-browser tests (about 100 s)
 scripts/verify.sh                         # tests + release build + live check if your settings are exported
 ```
-CI (`.github/workflows/rust-ci.yml`) downloads the pinned Lightpanda and runs all of them.
+CI (`.github/workflows/ci.yml`) downloads the pinned Lightpanda and runs the tests and release build for both engines.
 
 ## Honest limitations
 - **GitHub state history grows.** The state file is pushed after every cycle that changed it, and each push is a commit (a few hundred KB, mostly compressible). Use a dedicated private repo for `GITHUB_REPO`, raise `STATE_FLUSH_MIN_SECS` (e.g. 1800) to push less often (a crash can then re-send up to that much recent history), and squash or recreate the `bot-state` branch now and then.
@@ -100,6 +102,7 @@ CI (`.github/workflows/rust-ci.yml`) downloads the pinned Lightpanda and runs al
 |---|---|
 | `X is showing its login page` | Cookies missing, wrong or expired: log in again and copy fresh ones |
 | `the timeline did not render in time` | The browser can't run X's JavaScript or X is blocking it: see limitations |
+| `WATCHDOG: no X scheduler progress` / exit code `70` | The X process stopped reporting progress; the launcher restarts it. Check the last `stage` and browser error, or set `WATCHDOG_SECS=0` only to disable the safety restart. |
 | `X returned an error page` / `Rate limit exceeded` | X-side problem: the bot backs off |
 | `api.x.com/1.1/account/settings.json HTTP-404 codes:[34]` in Lightpanda output | X's own page is requesting a legacy settings endpoint that returns 404; this is not a bot feed request. It is non-fatal when the For-you page still renders and posts are extracted. |
 | `For you page rendered but no posts were found` | X's layout changed |
