@@ -212,8 +212,9 @@ impl Browser {
     /// Lightpanda accepts a WebSocket on the root; Chromium announces its URL at /json/version.
     async fn ws_url(&self) -> String {
         if self.s.kind == BrowserKind::Chromium {
-            if let Ok(resp) = reqwest::get(format!("http://127.0.0.1:{}/json/version", self.s.port)).await {
-                if let Ok(v) = resp.json::<Value>().await {
+            let endpoint = format!("http://127.0.0.1:{}/json/version", self.s.port);
+            if let Ok(Ok(resp)) = timeout(Duration::from_secs(2), reqwest::get(endpoint)).await {
+                if let Ok(Ok(v)) = timeout(Duration::from_secs(2), resp.json::<Value>()).await {
                     if let Some(u) = v["webSocketDebuggerUrl"].as_str() {
                         return u.to_string();
                     }
@@ -237,21 +238,35 @@ impl Browser {
             self.child = Some(child);
         }
         if self.cdp.is_none() {
-            let mut last = None;
-            for _ in 0..60 {
-                match connect_async(self.ws_url().await).await {
-                    Ok((ws, _)) => {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut last = String::from("no connection attempt completed");
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let url = timeout(Duration::from_secs(3).min(remaining), self.ws_url())
+                    .await
+                    .unwrap_or_else(|_| format!("ws://127.0.0.1:{}", self.s.port));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match timeout(Duration::from_secs(3).min(remaining), connect_async(url)).await {
+                    Ok(Ok((ws, _))) => {
                         self.cdp = Some(Cdp { ws, next_id: 0, events: Vec::new() });
                         return Ok(());
                     }
-                    Err(e) => {
-                        last = Some(e);
-                        sleep(Duration::from_millis(500)).await;
-                    }
+                    Ok(Err(e)) => last = e.to_string(),
+                    Err(_) => last = "CDP connection attempt timed out".into(),
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    sleep(Duration::from_millis(500).min(remaining)).await;
                 }
             }
             self.shutdown().await;
-            bail!("could not connect to browser CDP: {last:?}");
+            bail!("could not connect to browser CDP within 30s: {last}");
         }
         Ok(())
     }
@@ -265,7 +280,19 @@ impl Browser {
             self.shutdown().await;
         }
         self.in_flight = true;
-        let result = self.fetch_for_you_inner().await;
+        // The inner page budget does not include browser process startup/CDP connection. Bound the
+        // complete operation as well, so a failed browser handshake cannot hang the X engine.
+        let budget = self.s.page_timeout
+            + self.s.wait
+            + Duration::from_millis(self.s.scrolls as u64 * 2000 + 6000)
+            + Duration::from_secs(35);
+        let result = match timeout(budget, self.fetch_for_you_inner()).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.shutdown().await;
+                Err(anyhow!("browser startup or For-you fetch timed out after {}s", budget.as_secs()))
+            }
+        };
         self.in_flight = false;
         result
     }
@@ -294,6 +321,7 @@ impl Browser {
     }
 
     pub async fn shutdown(&mut self) {
+        self.in_flight = false;
         self.cdp = None;
         if let Some(mut c) = self.child.take() {
             let _ = c.start_kill();
