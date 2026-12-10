@@ -3,13 +3,13 @@ use serde_json::{json, Value};
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio_util::sync::CancellationToken;
 
-/// Extra time allowed beyond the planned wait before we call the scheduler stalled.
+/// Extra time allowed beyond the planned wait before /health calls the scheduler stalled.
 const STALL_MARGIN_SECS: u64 = 25 * 60;
 
 fn now() -> u64 {
@@ -20,6 +20,9 @@ pub struct Health {
     last_beat: AtomicU64,
     deadline: AtomicU64,
     cycles: AtomicU64,
+    /// Monotonic progress counter observed by the OS-thread watchdog.
+    beats: AtomicU64,
+    stage: Mutex<String>,
 }
 
 pub fn is_stalled(now: u64, deadline: u64) -> bool {
@@ -29,14 +32,38 @@ pub fn is_stalled(now: u64, deadline: u64) -> bool {
 impl Health {
     pub fn new() -> Self {
         let n = now();
-        Self { last_beat: AtomicU64::new(n), deadline: AtomicU64::new(n + 20 * 60), cycles: AtomicU64::new(0) }
+        Self {
+            last_beat: AtomicU64::new(n),
+            deadline: AtomicU64::new(n + 20 * 60),
+            cycles: AtomicU64::new(0),
+            beats: AtomicU64::new(0),
+            stage: Mutex::new("starting".into()),
+        }
     }
-    /// Scheduler progress marker. `planned_wait` = how long it will legitimately be silent.
-    pub fn beat(&self, planned_wait_secs: u64) {
+
+    /// Progress marker. planned_wait is an intentional quiet period (the next poll interval).
+    pub fn set_stage(&self, stage: &str, planned_wait_secs: u64) {
         let n = now();
         self.last_beat.store(n, Ordering::Relaxed);
         self.deadline.store(n + planned_wait_secs + STALL_MARGIN_SECS, Ordering::Relaxed);
+        self.beats.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut current) = self.stage.lock() {
+            *current = stage.chars().take(160).collect();
+        }
     }
+
+    pub fn beat(&self, planned_wait_secs: u64) {
+        self.set_stage("scheduler", planned_wait_secs);
+    }
+
+    pub fn beat_count(&self) -> u64 {
+        self.beats.load(Ordering::Relaxed)
+    }
+
+    pub fn stage_text(&self) -> String {
+        self.stage.lock().map(|s| s.clone()).unwrap_or_else(|_| "unavailable".into())
+    }
+
     pub fn cycle_done(&self) {
         self.cycles.fetch_add(1, Ordering::Relaxed);
     }
@@ -45,10 +72,12 @@ impl Health {
 async fn handler(State(h): State<Arc<Health>>) -> (StatusCode, Json<Value>) {
     let n = now();
     let stalled = is_stalled(n, h.deadline.load(Ordering::Relaxed));
+    let stage = h.stage_text();
     let body = json!({
         "status": if stalled { "stalled" } else { "ok" },
         "seconds_since_progress": n.saturating_sub(h.last_beat.load(Ordering::Relaxed)),
         "completed_cycles": h.cycles.load(Ordering::Relaxed),
+        "stage": stage,
     });
     (if stalled { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK }, Json(body))
 }
@@ -64,6 +93,7 @@ pub async fn serve(port: u16, health: Arc<Health>, token: CancellationToken) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn stall_detection() {
         assert!(!is_stalled(100, 100));
@@ -71,5 +101,15 @@ mod tests {
         let h = Health::new();
         h.beat(0);
         assert!(!is_stalled(now(), h.deadline.load(Ordering::Relaxed)));
+    }
+
+    #[test]
+    fn progress_reports_advance_watchdog_and_stage() {
+        let h = Health::new();
+        let before = h.beat_count();
+        h.set_stage("fetching account", 0);
+        h.beat(0);
+        assert_eq!(h.beat_count(), before + 2);
+        assert_eq!(h.stage_text(), "scheduler");
     }
 }
