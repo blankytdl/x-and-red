@@ -39,8 +39,6 @@ fn trunc(s: &str, n: usize) -> String {
 
 /// Telegram captions contain the post title only. Older INCLUDE_FOOTER and
 /// INCLUDE_REDDIT_LINK settings are intentionally ignored so they cannot restore the removed metadata.
-/// Telegram captions contain the post title only. Older INCLUDE_FOOTER and
-/// INCLUDE_REDDIT_LINK settings are intentionally ignored so they cannot restore the removed metadata.
 pub fn caption(p: &Post, spoiler: bool, o: CaptionOpts) -> String {
     let mut out = String::new();
     for lim in [300usize, 150, 60, 20] {
