@@ -8,6 +8,10 @@ Telegram via the Bot API.
 
 Your existing Python implementation is untouched: this lives in its own directory.
 
+## Telegram captions
+
+Captions contain the post title only. Subreddit, author and "Open on Reddit" metadata are removed. NSFW labels and Telegram spoiler formatting are preserved. Legacy footer/link environment flags are ignored.
+
 ## What changed in this revision
 
 **Videos**
@@ -114,7 +118,7 @@ SPOILER_MODE=mark                               # mark | skip | ignore
   (these three were hardcoded in `config.py`; now env vars). Each subreddit is fetched independently and its own
   `_LIMIT` is honoured; there is no shared combined-page limit.
 - **Local state only:** existing host state is loaded from `STATE_PATH`. There is no GitHub API integration or remote backup. Back up the JSON file yourself before deleting or recreating the server. If the state file is missing, the first run seeds existing Reddit posts instead of sending the whole backlog (`SEND_BACKLOG_ON_FIRST_RUN=true` changes this).
-- **Same caption layout:** title / `r/sub • u/author` / "Open on Reddit" link. Spoiler detection keeps the Python heuristics
+- **Caption layout:** Telegram captions contain only the post title (plus the existing NSFW label and Telegram spoiler wrapper where applicable). The subreddit, author and "Open on Reddit" link are intentionally omitted; legacy `INCLUDE_FOOTER` and `INCLUDE_REDDIT_LINK` settings no longer restore them. Spoiler detection keeps the Python heuristics
   (title `[spoiler`/`(spoiler)`, flair) plus old.reddit's spoiler stamp. Seen-tracking is per destination channel, like `channel_seen`.
 - **Tall/wide images** are padded with white to stay under Telegram's 20:1 limit (as the Pillow code did), via `ffmpeg`.
 - **Intentional differences:** it reads old.reddit through a real browser instead of RSS; polls every 15 min (your spec) instead of each sub every ≥75 s;
