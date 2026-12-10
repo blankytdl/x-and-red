@@ -37,8 +37,8 @@ fn trunc(s: &str, n: usize) -> String {
     }
 }
 
-/// Same layout as the Python bot: title / "r/sub • u/author" / "Open on Reddit" link, blank-line
-/// separated. Telegram's caption limit is 1024 chars after parsing; we stay under 1000 raw chars.
+/// Telegram captions contain the post title only. Older INCLUDE_FOOTER and
+/// INCLUDE_REDDIT_LINK settings are intentionally ignored so they cannot restore the removed metadata.
 /// Telegram captions contain the post title only. Older INCLUDE_FOOTER and
 /// INCLUDE_REDDIT_LINK settings are intentionally ignored so they cannot restore the removed metadata.
 pub fn caption(p: &Post, spoiler: bool, o: CaptionOpts) -> String {
