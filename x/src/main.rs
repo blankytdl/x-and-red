@@ -196,14 +196,6 @@ async fn run() -> Result<()> {
     let http = http_client(&cfg.user_agent)?;
     let token = CancellationToken::new();
     let health = Arc::new(health::Health::new());
-    let watchdog = watchdog_limit();
-    if !watchdog.is_zero() {
-        spawn_watchdog(health.clone(), watchdog, token.clone());
-        info!(limit_secs = watchdog.as_secs(), "X watchdog started");
-    } else {
-        info!("X watchdog disabled (WATCHDOG_SECS=0)");
-    }
-
     tokio::spawn({
         let t = token.clone();
         async move {
@@ -226,6 +218,16 @@ async fn run() -> Result<()> {
 
     let gh: Option<(Client, GithubSettings)> = cfg.github.clone().map(|g| (http.clone(), g));
     let store = seen_store::SeenStore::open(cfg.state_path.clone(), cfg.seen_cap, gh).await?;
+
+    let watchdog = watchdog_limit();
+    if !watchdog.is_zero() {
+        spawn_watchdog(health.clone(), watchdog, token.clone());
+        info!(limit_secs = watchdog.as_secs(), "X watchdog started");
+    } else {
+        info!("X watchdog disabled (WATCHDOG_SECS=0)");
+    }
+
+
 
     if let Some((url, every)) = cfg.self_ping.clone() {
         tokio::spawn(self_ping::run(http.clone(), url, every, token.clone()));
