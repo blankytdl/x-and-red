@@ -257,14 +257,16 @@ impl Scheduler {
             }
         }
         let heartbeat_health = self.health.clone();
-        let browser = self.browser.as_mut().ok_or_else(|| anyhow::anyhow!("no browser"))?;
-        let fetch = browser.fetch_for_you();
-        tokio::pin!(fetch);
-        let result = loop {
-            tokio::select! {
-                result = &mut fetch => break result,
-                _ = sleep(Duration::from_secs(30)) => {
-                    heartbeat_health.set_stage("waiting for X For-you browser response", 0);
+        let result = {
+            let browser = self.browser.as_mut().ok_or_else(|| anyhow::anyhow!("no browser"))?;
+            let fetch = browser.fetch_for_you();
+            tokio::pin!(fetch);
+            loop {
+                tokio::select! {
+                    result = &mut fetch => break result,
+                    _ = sleep(Duration::from_secs(30)) => {
+                        heartbeat_health.set_stage("waiting for X For-you browser response", 0);
+                    }
                 }
             }
         };
