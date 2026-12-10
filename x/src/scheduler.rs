@@ -101,6 +101,7 @@ impl Scheduler {
                 break;
             }
             let started = Instant::now();
+            self.health.set_stage("cycle starting", 0);
             // On SIGTERM give the cycle 20 s to wrap up (Render kills after ~30 s), then
             // abandon it so the final state flush still happens.
             let tok = self.token.clone();
@@ -111,7 +112,13 @@ impl Scheduler {
             };
             match outcome {
                 Some(Ok(())) => {}
-                Some(Err(_)) => warn!("cycle exceeded its hard timeout; continuing with the next cycle"),
+                Some(Err(_)) => {
+                    warn!("cycle exceeded its hard timeout; restarting the browser before the next cycle");
+                    if let Some(browser) = self.browser.as_mut() {
+                        browser.shutdown().await;
+                    }
+                    self.health.set_stage("cycle timed out; browser reset", 0);
+                }
                 None => warn!("shutdown grace period elapsed; abandoning current cycle"),
             }
             if self.token.is_cancelled() {
@@ -120,11 +127,26 @@ impl Scheduler {
             self.cycles += 1;
             self.health.cycle_done();
             let wait = self.cfg.interval.saturating_sub(started.elapsed()).max(Duration::from_secs(30)) + self.penalty;
-            self.health.beat(wait.as_secs());
+            self.health.set_stage("idle until next poll", wait.as_secs());
             info!(next_in_secs = wait.as_secs(), "cycle finished");
-            tokio::select! {
-                _ = self.token.cancelled() => break,
-                _ = sleep(wait) => {}
+
+            // Keep the host console and independent watchdog informed during long poll intervals.
+            let mut remaining = wait;
+            while !remaining.is_zero() {
+                let tick = remaining.min(Duration::from_secs(60));
+                tokio::select! {
+                    _ = self.token.cancelled() => break,
+                    _ = sleep(tick) => {
+                        remaining = remaining.saturating_sub(tick);
+                        self.health.set_stage("idle until next poll", remaining.as_secs());
+                        if !remaining.is_zero() {
+                            info!(next_in_secs = remaining.as_secs(), "waiting for next poll");
+                        }
+                    }
+                }
+            }
+            if self.token.is_cancelled() {
+                break;
             }
         }
         info!("shutting down: flushing state");
@@ -157,7 +179,7 @@ impl Scheduler {
                 sleep(cfg.request_gap).await;
             }
             let t0 = Instant::now();
-            self.health.beat(0);
+            self.health.set_stage(&format!("fetching X account @{}", acc.handle), 0);
             attempted += 1;
             if let Err(e) = self.process_account(acc).await {
                 failed += 1;
@@ -174,7 +196,7 @@ impl Scheduler {
                     info!(retry_in_secs = t.saturating_duration_since(Instant::now()).as_secs(), "For you is backing off after a failure");
                 }
                 _ => {
-                    self.health.beat(0);
+                    self.health.set_stage("loading X For-you browser feed", 0);
                     for_you_attempted = true;
                     match self.process_for_you().await {
                         Ok(()) => {
@@ -265,6 +287,7 @@ impl Scheduler {
             if handled >= max_new {
                 break; // the rest waits for the next cycle
             }
+            self.health.set_stage(&format!("processing X post {}", it.id), 0);
             match self.handle_item(chat, &it, for_you).await {
                 Next::Continue => handled += 1,
                 Next::Wait => {} // doesn't use up the budget, so waiting posts can't starve newer ones
