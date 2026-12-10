@@ -176,7 +176,21 @@ impl Scheduler {
             let ai = (first + k) % n;
             let acc = &cfg.accounts[ai];
             if k > 0 {
-                sleep(cfg.request_gap).await;
+                let mut remaining = cfg.request_gap;
+                self.health.set_stage("waiting between X account feeds", remaining.as_secs());
+                while !remaining.is_zero() {
+                    let tick = remaining.min(Duration::from_secs(60));
+                    tokio::select! {
+                        _ = self.token.cancelled() => break,
+                        _ = sleep(tick) => {
+                            remaining = remaining.saturating_sub(tick);
+                            self.health.set_stage("waiting between X account feeds", remaining.as_secs());
+                        }
+                    }
+                }
+                if self.token.is_cancelled() {
+                    break;
+                }
             }
             let t0 = Instant::now();
             self.health.set_stage(&format!("fetching X account @{}", acc.handle), 0);
@@ -243,21 +257,17 @@ impl Scheduler {
             }
         }
         let heartbeat_health = self.health.clone();
-        let heartbeat_stop = CancellationToken::new();
-        let heartbeat_cancel = heartbeat_stop.clone();
-        let heartbeat = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = heartbeat_cancel.cancelled() => break,
-                    _ = sleep(Duration::from_secs(30)) => {
-                        heartbeat_health.set_stage("waiting for X For-you browser response", 0);
-                    }
+        let browser = self.browser.as_mut().ok_or_else(|| anyhow::anyhow!("no browser"))?;
+        let fetch = browser.fetch_for_you();
+        tokio::pin!(fetch);
+        let result = loop {
+            tokio::select! {
+                result = &mut fetch => break result,
+                _ = sleep(Duration::from_secs(30)) => {
+                    heartbeat_health.set_stage("waiting for X For-you browser response", 0);
                 }
             }
-        });
-        let result = self.browser.as_mut().ok_or_else(|| anyhow::anyhow!("no browser"))?.fetch_for_you().await;
-        heartbeat_stop.cancel();
-        let _ = heartbeat.await;
+        };
         let items = result?;
         if items.is_empty() {
             warn!("For you page rendered but no posts were found; X's page layout may have changed");
