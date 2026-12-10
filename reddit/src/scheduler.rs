@@ -37,21 +37,9 @@ fn trunc(s: &str, n: usize) -> String {
     }
 }
 
-/// Same layout as the Python bot: title / "r/sub • u/author" / "Open on Reddit" link, blank-line
-/// separated. Telegram's caption limit is 1024 chars after parsing; we stay under 1000 raw chars.
+/// Telegram captions contain the post title only. Older INCLUDE_FOOTER and
+/// INCLUDE_REDDIT_LINK settings are intentionally ignored so they cannot restore the removed metadata.
 pub fn caption(p: &Post, spoiler: bool, o: CaptionOpts) -> String {
-    let mut tail: Vec<String> = Vec::new();
-    if o.footer {
-        let mut f = String::new();
-        if !p.subreddit.is_empty() {
-            f.push_str(&format!("r/{} • ", esc(&p.subreddit)));
-        }
-        f.push_str(&format!("u/{}", esc(&p.author)));
-        tail.push(f);
-    }
-    if o.link {
-        tail.push(format!("<a href=\"{}\">Open on Reddit</a>", esc(&p.permalink).replace('"', "&quot;")));
-    }
     let mut out = String::new();
     for lim in [300usize, 150, 60, 20] {
         let mut parts: Vec<String> = Vec::new();
@@ -59,7 +47,6 @@ pub fn caption(p: &Post, spoiler: bool, o: CaptionOpts) -> String {
             let t = esc(&trunc(p.title.trim(), lim));
             parts.push(if spoiler { format!("<tg-spoiler>{t}</tg-spoiler>") } else { t });
         }
-        parts.extend(tail.iter().cloned());
         if p.nsfw {
             if let Some(first) = parts.first_mut() {
                 *first = format!("[NSFW] {first}");
@@ -1945,22 +1932,26 @@ mod tests {
     }
 
     #[test]
-    fn caption_matches_python_layout_and_marks_spoilers() {
+    fn caption_contains_only_the_title_even_when_legacy_footer_flags_are_enabled() {
         let o = CaptionOpts { title: true, footer: true, link: true };
         let c = caption(&post("Hello", false), false, o);
-        assert_eq!(c, "Hello\n\nr/anime • u/bob\n\n<a href=\"https://www.reddit.com/r/x/comments/a/\">Open on Reddit</a>");
+        assert_eq!(c, "Hello");
+        assert!(!c.contains("r/anime"));
+        assert!(!c.contains("u/bob"));
+        assert!(!c.contains("Open on Reddit"));
         assert!(caption(&post(&"<".repeat(2000), false), false, o).chars().count() <= 1024);
         let s = caption(&post("Big twist", true), true, o);
-        assert!(s.starts_with("<tg-spoiler>Big twist</tg-spoiler>"));
-        assert_eq!(caption(&post("T", false), false, CaptionOpts { title: false, footer: false, link: false }), "");
+        assert_eq!(s, "<tg-spoiler>Big twist</tg-spoiler>");
+        assert_eq!(caption(&post("T", false), false, CaptionOpts { title: false, footer: true, link: true }), "");
     }
 
     #[test]
-    fn caption_escapes_permalink() {
+    fn caption_never_emits_a_reddit_permalink() {
         let mut p = post("T", false);
-        p.permalink = "https://x/\"><b>".into();
-        let c = caption(&p, false, CaptionOpts { title: false, footer: false, link: true });
-        assert!(!c.contains("\"><b>"));
+        p.permalink = "https://example.invalid/unsafe".into();
+        let c = caption(&p, false, CaptionOpts { title: true, footer: true, link: true });
+        assert_eq!(c, "T");
+        assert!(!c.contains("example.invalid"));
     }
 
     #[test]
@@ -2141,16 +2132,14 @@ mod tests {
     }
 
     #[test]
-    fn nsfw_posts_get_a_label_in_the_caption() {
-        let o = CaptionOpts { title: true, footer: true, link: false };
+    fn nsfw_caption_keeps_the_label_but_omits_subreddit_author_and_link() {
+        let o = CaptionOpts { title: true, footer: true, link: true };
         let mut p = post("Hello", false);
         p.nsfw = true;
-        assert_eq!(caption(&p, false, o), "[NSFW] Hello\n\nr/anime • u/bob");
-        // spoiler wrapping stays inside the label
-        assert!(caption(&p, true, o).starts_with("[NSFW] <tg-spoiler>Hello</tg-spoiler>"));
-        // SFW captions are unchanged; no caption at all stays empty
-        assert_eq!(caption(&post("Hello", false), false, o), "Hello\n\nr/anime • u/bob");
-        assert_eq!(caption(&p, false, CaptionOpts { title: false, footer: false, link: false }), "");
+        assert_eq!(caption(&p, false, o), "[NSFW] Hello");
+        assert_eq!(caption(&p, true, o), "[NSFW] <tg-spoiler>Hello</tg-spoiler>");
+        assert_eq!(caption(&post("Hello", false), false, o), "Hello");
+        assert_eq!(caption(&p, false, CaptionOpts { title: false, footer: true, link: true }), "");
         assert!(caption(&{ let mut long = post(&"x".repeat(5000), false); long.nsfw = true; long }, false, o).chars().count() <= 1024);
     }
 

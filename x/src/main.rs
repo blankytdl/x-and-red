@@ -14,25 +14,150 @@ mod x_source;
 use anyhow::{anyhow, Result};
 use config::{Config, GithubSettings};
 use reqwest::Client;
-use std::{sync::Arc, time::Duration};
+use std::{
+    fs::OpenOptions,
+    io::{self, Write},
+    path::PathBuf,
+    sync::{mpsc::SyncSender, Arc},
+    time::Duration,
+};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{fmt::MakeWriter, prelude::*, EnvFilter};
+
+/// Queue log writes away from the single-thread Tokio runtime. A panel console pipe or
+/// disk that stops draining must not block network polling and delivery.
+#[derive(Clone)]
+struct QueuedMakeWriter {
+    tx: SyncSender<Vec<u8>>,
+}
+
+struct QueuedWriter {
+    tx: SyncSender<Vec<u8>>,
+    buf: Vec<u8>,
+}
+
+impl QueuedMakeWriter {
+    fn spawn(name: &str, mut sink: Box<dyn Write + Send>) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4096);
+        let _ = std::thread::Builder::new().name(name.to_string()).spawn(move || {
+            for chunk in rx {
+                let _ = sink.write_all(&chunk);
+                let _ = sink.flush();
+            }
+        });
+        Self { tx }
+    }
+}
+
+impl<'a> MakeWriter<'a> for QueuedMakeWriter {
+    type Writer = QueuedWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        QueuedWriter { tx: self.tx.clone(), buf: Vec::new() }
+    }
+}
+
+impl Write for QueuedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for QueuedWriter {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            // If the queue is full, drop this log line rather than block the runtime.
+            let _ = self.tx.try_send(std::mem::take(&mut self.buf));
+        }
+    }
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let writer = QueuedMakeWriter::spawn("x-log-console", Box::new(io::stderr()));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_writer(writer))
+        .init();
+}
+
+fn watchdog_log_path() -> PathBuf {
+    std::env::var_os("X_LOG_PATH")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOG_DIR").map(|d| PathBuf::from(d).join("x.log")))
+        .unwrap_or_else(|| PathBuf::from("/home/container/logs/x.log"))
+}
+
+fn watchdog_limit() -> Duration {
+    match std::env::var("WATCHDOG_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => Duration::ZERO,
+        Some(n) => Duration::from_secs(n.clamp(120, 86_400)),
+        None => Duration::from_secs(900),
+    }
+}
+
+/// Independent OS thread: it can restart the process even if the single-thread async runtime stalls.
+fn spawn_watchdog(health: Arc<health::Health>, limit: Duration, token: CancellationToken) {
+    let started = std::thread::Builder::new().name("x-watchdog".into()).spawn(move || {
+        let mut last_count = health.beat_count();
+        let mut last_change = std::time::Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_secs(30));
+            if token.is_cancelled() {
+                return;
+            }
+            let count = health.beat_count();
+            if count != last_count {
+                last_count = count;
+                last_change = std::time::Instant::now();
+                continue;
+            }
+            if last_change.elapsed() < limit {
+                continue;
+            }
+
+            let note = format!(
+                "WATCHDOG: no X scheduler progress for {}s (last stage: {}); exiting so the launcher restarts the engine\n",
+                last_change.elapsed().as_secs(),
+                health.stage_text()
+            );
+            let path = watchdog_log_path();
+            let _ = std::thread::spawn(move || {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+                    let _ = file.write_all(note.as_bytes());
+                }
+            });
+            std::thread::sleep(Duration::from_secs(2));
+            std::process::exit(70);
+        }
+    });
+    if started.is_err() {
+        eprintln!("could not start the X watchdog thread");
+    }
+}
 
 fn http_client(user_agent: &str) -> Result<Client> {
     Ok(Client::builder()
         .user_agent(user_agent)
         .pool_max_idle_per_host(1)
         .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(45))
         .build()?)
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-        .init();
+    init_tracing();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("check") => check().await,
@@ -71,7 +196,6 @@ async fn run() -> Result<()> {
     let http = http_client(&cfg.user_agent)?;
     let token = CancellationToken::new();
     let health = Arc::new(health::Health::new());
-
     tokio::spawn({
         let t = token.clone();
         async move {
@@ -94,6 +218,14 @@ async fn run() -> Result<()> {
 
     let gh: Option<(Client, GithubSettings)> = cfg.github.clone().map(|g| (http.clone(), g));
     let store = seen_store::SeenStore::open(cfg.state_path.clone(), cfg.seen_cap, gh).await?;
+
+    let watchdog = watchdog_limit();
+    if !watchdog.is_zero() {
+        spawn_watchdog(health.clone(), watchdog, token.clone());
+        info!(limit_secs = watchdog.as_secs(), "X watchdog started");
+    } else {
+        info!("X watchdog disabled (WATCHDOG_SECS=0)");
+    }
 
     if let Some((url, every)) = cfg.self_ping.clone() {
         tokio::spawn(self_ping::run(http.clone(), url, every, token.clone()));
