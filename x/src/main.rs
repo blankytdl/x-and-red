@@ -124,7 +124,7 @@ fn spawn_watchdog(health: Arc<health::Health>, limit: Duration, token: Cancellat
             }
 
             let note = format!(
-                "WATCHDOG: no X scheduler progress for {}s (last stage: {}); exiting so the launcher restarts the engine\\n",
+                "WATCHDOG: no X scheduler progress for {}s (last stage: {}); exiting so the launcher restarts the engine\n",
                 last_change.elapsed().as_secs(),
                 health.stage_text()
             );
