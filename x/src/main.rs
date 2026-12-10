@@ -227,8 +227,6 @@ async fn run() -> Result<()> {
         info!("X watchdog disabled (WATCHDOG_SECS=0)");
     }
 
-
-
     if let Some((url, every)) = cfg.self_ping.clone() {
         tokio::spawn(self_ping::run(http.clone(), url, every, token.clone()));
     } else {
