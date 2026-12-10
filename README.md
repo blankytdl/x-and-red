@@ -43,9 +43,7 @@ ignores it on purpose and uses `DATA_DIR` (`seen_posts.json` for Reddit, `x_seen
 - **Tested here:** the launcher, with stand-in engine binaries: per-engine settings and isolation, secret redaction, executable-bit fix,
   crash backoff and give-up, out-of-memory hint, clean SIGTERM and console `stop`, and every error message.
   All 60 `.env.example` keys were checked against the Rust sources.
-- **Not tested here:** the Rust code. There is no Rust toolchain in my sandbox, so I did not touch either engine's code; the CI
-  build is the first compile. Neither engine has been run against the real x.com / Reddit by me. The X engine's own README says the
-  same, and whether Lightpanda can run X's JavaScript (For-you feed) is its biggest unknown. Account mode does not need it.
+- **CI is required before merge:** the branch changes the X runtime's freeze protection and the Reddit caption formatter. The GitHub Actions workflow compiles and tests both Rust engines for pull requests; live behavior against real x.com / Reddit and Telegram still requires deployment testing. Lightpanda's ability to run X's JavaScript (For-you feed) remains an upstream compatibility limitation. Account RSS mode does not need the browser.
 - **Not a single binary.** Merging both into one Rust program would mean editing ~700 KB of code I cannot compile here, so the
   engines stay separate and unmodified. Two processes use more RAM than one; the Reddit browser shuts down between polls to offset this.
 - **Public Nitter instances come and go.** Add several to `RSS_SOURCES` or self-host one.
