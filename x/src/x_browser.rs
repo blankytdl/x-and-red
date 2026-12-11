@@ -269,7 +269,7 @@ fn parse_home_timeline_api(raw: &str) -> Vec<FeedItem> {
         let user_scope = tweet.pointer("/core/user_results")
             .or_else(|| tweet.get("user_results"))
             .unwrap_or(tweet);
-        let handle = first_string([
+        let handle = [
             tweet.pointer("/core/user_results/result/legacy/screen_name").and_then(Value::as_str),
             tweet.pointer("/core/user_results/result/screen_name").and_then(Value::as_str),
             tweet.pointer("/core/user_results/result/core/screen_name").and_then(Value::as_str),
@@ -277,11 +277,13 @@ fn parse_home_timeline_api(raw: &str) -> Vec<FeedItem> {
             tweet.pointer("/legacy/user/screen_name").and_then(Value::as_str),
             find_string_field(user_scope, "screen_name", 0),
             find_string_field(tweet, "screen_name", 0),
-        ])?;
+        ].into_iter().flatten().find(|h| valid_handle(h)).unwrap_or("i");
 
-        if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) || !valid_handle(handle) {
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
+        // X's FxEmbed endpoint uses the numeric status ID as the lookup key. "i" is the
+        // canonical generic status route when the author wrapper is absent from a timeline item.
         Some((id, handle.to_string()))
     }
 
@@ -1355,6 +1357,26 @@ mod tests {
         let items = parse_home_timeline_api(&raw);
         assert_eq!(items, vec![FeedItem {
             handle: "WrappedUser".into(),
+            id: "1234567890123456789".into(),
+            reposter: None,
+        }]);
+    }
+
+    #[test]
+    fn home_timeline_uses_generic_handle_when_author_wrapper_is_missing() {
+        let raw = json!({
+            "data": {"home": {"home_timeline_urt": {"instructions": [{
+                "entries": [{
+                    "entryId": "tweet-1234567890123456789",
+                    "content": {"itemContent": {"tweet_results": {"result": {
+                        "__typename": "TweetWithVisibilityResults",
+                        "tweet": {"legacy": {"full_text": "private text"}}
+                    }}}}
+                }]
+            }]}}}
+        }).to_string();
+        assert_eq!(parse_home_timeline_api(&raw), vec![FeedItem {
+            handle: "i".into(),
             id: "1234567890123456789".into(),
             reposter: None,
         }]);
