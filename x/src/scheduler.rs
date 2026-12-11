@@ -893,6 +893,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn for_you_feed_end_to_end_with_redesigned_timeline_dom() {
+        let Some(bin) = lightpanda() else {
+            eprintln!("SKIPPED: set LIGHTPANDA_BIN to run the browser tests");
+            return;
+        };
+        let mut e = fy_env("fy-redesigned", &bin, 19317, "/home", &[]).await;
+        let old = snow(5000, 11);
+        let m = e.m.clone();
+
+        // First visit seeds the existing item from the redesigned urt/list-item markup.
+        m.pages.lock().unwrap().insert(
+            "/home".into(),
+            testutil::x_page_redesigned(&[testutil::fp("nasa", &old)]),
+        );
+        e.sched.cycle().await;
+        assert_eq!(m.total_tg(), 0, "first visit only seeds");
+        assert!(e.sched.store.sub_known("@chan", "@foryou"));
+
+        // A newly discovered post must be extracted from the data-href on its urt list item.
+        let fresh = snow(300, 12);
+        photo(&m, "redesigned.jpg");
+        m.set_fx(&fresh, 200, FxSpec::new("esa", "redesigned timeline post").photo("redesigned.jpg").json(m.port));
+        m.pages.lock().unwrap().insert(
+            "/home".into(),
+            testutil::x_page_redesigned(&[testutil::fp("esa", &fresh)]),
+        );
+        e.sched.cycle().await;
+
+        let photos = m.calls("sendPhoto");
+        assert_eq!(photos.len(), 1, "the redesigned DOM post is extracted and delivered");
+        assert!(photos[0].contains("redesigned timeline post"));
+        assert_eq!(e.sched.penalty, Duration::ZERO);
+
+        e.sched.browser.as_mut().unwrap().shutdown().await;
+        let _ = std::fs::remove_file(&e.state);
+    }
+
+    #[tokio::test]
     async fn for_you_login_wall_and_error_pages_back_off_with_a_clear_reason() {
         let Some(bin) = lightpanda() else {
             eprintln!("SKIPPED: set LIGHTPANDA_BIN to run the browser tests");
