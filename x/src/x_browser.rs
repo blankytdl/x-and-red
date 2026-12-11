@@ -1448,10 +1448,10 @@ mod tests {
 
     #[test]
     fn extraction_script_supports_legacy_and_redesigned_x_timeline_dom() {
-        assert!(EXTRACT_JS.contains("article[data-testid=\\\"tweet\\\"]"));
-        assert!(EXTRACT_JS.contains("div[id^=\\\"urt:\\\"] > ul > li"));
-        assert!(EXTRACT_JS.contains("[data-href*=\\\"/status/\\\"]"));
-        assert!(EXTRACT_JS.contains("qa('article[data-testid=\\\"tweet\\\"], article')"));
+        assert!(EXTRACT_JS.contains(r#"article[data-testid="tweet"]"#));
+        assert!(EXTRACT_JS.contains(r#"div[id^="urt:"] > ul > li"#));
+        assert!(EXTRACT_JS.contains(r#"[data-href*="/status/"]"#));
+        assert!(EXTRACT_JS.contains(r#"qa('article[data-testid="tweet"], article')"#));
         assert!(EXTRACT_JS.contains("identifiedPostCount"));
     }
 
