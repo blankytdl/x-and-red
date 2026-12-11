@@ -199,7 +199,7 @@ pub fn repost_label(context: &str) -> Option<String> {
 /// as separate timeline posts. Promoted entries are excluded; post contents are never logged.
 fn parse_home_timeline_api(raw: &str) -> Vec<FeedItem> {
     fn tweet_object(mut value: &Value) -> &Value {
-        for _ in 0..4 {
+        for _ in 0..8 {
             if let Some(tweet) = value.get("tweet").filter(|v| v.is_object()) {
                 value = tweet;
             } else if let Some(result) = value.get("result").filter(|v| v.is_object()) {
@@ -215,24 +215,74 @@ fn parse_home_timeline_api(raw: &str) -> Vec<FeedItem> {
         values.into_iter().flatten().find(|s| !s.is_empty())
     }
 
-    fn id_and_handle(tweet_results: &Value) -> Option<(String, String)> {
+    fn find_string_field<'a>(value: &'a Value, field: &str, depth: usize) -> Option<&'a str> {
+        if depth > 24 { return None; }
+        match value {
+            Value::Object(map) => {
+                if let Some(s) = map.get(field).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    return Some(s);
+                }
+                for (key, child) in map {
+                    // A quote or retweet's nested original is not the top-level timeline author/id.
+                    if matches!(key.as_str(), "quoted_status_result" | "quoted_tweet_results" |
+                        "quoted_status" | "quotedStatus" | "retweeted_status_result" | "retweeted_status") {
+                        continue;
+                    }
+                    // Do not mistake the author's own user ID for the tweet ID.
+                    if field == "rest_id" && matches!(key.as_str(), "user_results" | "user") {
+                        continue;
+                    }
+                    if let Some(found) = find_string_field(child, field, depth + 1) {
+                        return Some(found);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for child in items.iter().take(100) {
+                    if let Some(found) = find_string_field(child, field, depth + 1) {
+                        return Some(found);
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn entry_tweet_id(entry_id: Option<&str>) -> Option<String> {
+        let suffix = entry_id?.rsplit("tweet-").next()?;
+        let digits: String = suffix.chars().take_while(|c| c.is_ascii_digit()).collect();
+        (digits.len() >= 5).then_some(digits)
+    }
+
+    fn id_and_handle(tweet_results: &Value, entry_id: Option<&str>) -> Option<(String, String)> {
         let root = tweet_results.get("result").unwrap_or(tweet_results);
         let tweet = tweet_object(root);
         let id = first_string([
             tweet.get("rest_id").and_then(Value::as_str),
             tweet.pointer("/legacy/id_str").and_then(Value::as_str),
             tweet.get("id_str").and_then(Value::as_str),
-        ])?;
+            find_string_field(tweet, "rest_id", 0),
+            find_string_field(tweet, "id_str", 0),
+        ]).map(str::to_string).or_else(|| entry_tweet_id(entry_id))?;
+
+        let user_scope = tweet.pointer("/core/user_results")
+            .or_else(|| tweet.get("user_results"))
+            .unwrap_or(tweet);
         let handle = first_string([
             tweet.pointer("/core/user_results/result/legacy/screen_name").and_then(Value::as_str),
             tweet.pointer("/core/user_results/result/screen_name").and_then(Value::as_str),
+            tweet.pointer("/core/user_results/result/core/screen_name").and_then(Value::as_str),
             tweet.pointer("/user_results/result/legacy/screen_name").and_then(Value::as_str),
             tweet.pointer("/legacy/user/screen_name").and_then(Value::as_str),
+            find_string_field(user_scope, "screen_name", 0),
+            find_string_field(tweet, "screen_name", 0),
         ])?;
+
         if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) || !valid_handle(handle) {
             return None;
         }
-        Some((id.to_string(), handle.to_string()))
+        Some((id, handle.to_string()))
     }
 
     fn repost_context(value: &Value) -> Option<String> {
@@ -255,12 +305,13 @@ fn parse_home_timeline_api(raw: &str) -> Vec<FeedItem> {
         Some(user.to_string())
     }
 
-    fn walk(value: &Value, promoted: bool, reposter: Option<&str>, out: &mut Vec<FeedItem>, depth: usize) {
+    fn walk(value: &Value, promoted: bool, reposter: Option<&str>, entry_id: Option<&str>, out: &mut Vec<FeedItem>, depth: usize) {
         if depth > 48 || out.len() >= 500 {
             return;
         }
         match value {
             Value::Object(map) => {
+                let current_entry_id = map.get("entryId").and_then(Value::as_str).or(entry_id);
                 let entry_promoted = map.get("entryId").and_then(Value::as_str)
                     .is_some_and(|s| s.to_ascii_lowercase().contains("promoted"));
                 let is_promoted = promoted || entry_promoted || map.contains_key("promotedMetadata");
@@ -271,7 +322,7 @@ fn parse_home_timeline_api(raw: &str) -> Vec<FeedItem> {
                 let context = map.get("socialContext").and_then(repost_context)
                     .or_else(|| reposter.map(str::to_string));
                 if let Some(tweet_results) = map.get("tweet_results") {
-                    if let Some((id, handle)) = id_and_handle(tweet_results) {
+                    if let Some((id, handle)) = id_and_handle(tweet_results, current_entry_id) {
                         if !out.iter().any(|item| item.id == id) {
                             let reposter = context.as_deref().map(|name| {
                                 if name.to_ascii_lowercase().contains("repost") {
@@ -287,12 +338,12 @@ fn parse_home_timeline_api(raw: &str) -> Vec<FeedItem> {
                     return;
                 }
                 for child in map.values() {
-                    walk(child, is_promoted, context.as_deref(), out, depth + 1);
+                    walk(child, is_promoted, context.as_deref(), current_entry_id, out, depth + 1);
                 }
             }
             Value::Array(items) => {
                 for child in items.iter().take(10_000) {
-                    walk(child, promoted, reposter, out, depth + 1);
+                    walk(child, promoted, reposter, entry_id, out, depth + 1);
                 }
             }
             _ => {}
@@ -304,7 +355,7 @@ fn parse_home_timeline_api(raw: &str) -> Vec<FeedItem> {
     }
     let Ok(value) = serde_json::from_str::<Value>(raw) else { return Vec::new() };
     let mut out = Vec::new();
-    walk(&value, false, None, &mut out, 0);
+    walk(&value, false, None, None, &mut out, 0);
     out
 }
 
@@ -1080,6 +1131,7 @@ async fn navigate_and_extract(cdp: &mut Cdp, target: &str, s: &BrowserSettings, 
             response.route, response.method, response.resource_type, response.status, summary
         ));
     }
+    info!(api_posts = api_posts.len(), "X HomeTimeline parser result (only post count is logged)");
     if !api_posts.is_empty() {
         if let Some(page_json) = r.pointer("/result/value").and_then(Value::as_str) {
             if let Ok(mut page) = serde_json::from_str::<Value>(page_json) {
@@ -1278,6 +1330,34 @@ mod tests {
             FeedItem { handle: "NASA".into(), id: "111".into(), reposter: Some("Jane Doe reposted".into()) },
             FeedItem { handle: "esa".into(), id: "333".into(), reposter: None },
         ]);
+    }
+
+    #[test]
+    fn parses_wrapped_home_timeline_tweets_with_entry_id_and_nested_user() {
+        let raw = json!({
+            "data": {"home": {"home_timeline_urt": {"instructions": [{
+                "entries": [{
+                    "entryId": "home-conversation-1234567890123456789-tweet-1234567890123456789",
+                    "content": {"itemContent": {"tweet_results": {"result": {
+                        "__typename": "TweetWithVisibilityResults",
+                        "tweet": {
+                            "__typename": "Tweet",
+                            "legacy": {"full_text": "private text"},
+                            "core": {"user_results": {"result": {
+                                "__typename": "User",
+                                "profile": {"screen_name": "WrappedUser"}
+                            }}}
+                        }
+                    }}}}
+                }]
+            }]}}}
+        }).to_string();
+        let items = parse_home_timeline_api(&raw);
+        assert_eq!(items, vec![FeedItem {
+            handle: "WrappedUser".into(),
+            id: "1234567890123456789".into(),
+            reposter: None,
+        }]);
     }
 
     #[test]
