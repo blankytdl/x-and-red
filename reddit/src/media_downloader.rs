@@ -241,11 +241,14 @@ pub async fn fetch_reddit_video(client: &Client, ffmpeg: &str, id: &str, max_tot
         None => (legacy_video_names(), legacy_audio_names(), false),
     };
 
+    // The total operation is also bounded by the scheduler. Keep one bad/stalled rendition
+    // from consuming that entire budget so lower-quality fallbacks still get a chance.
+    let rendition_timeout = request_timeout.min(Duration::from_secs(30));
     let mut video: Option<TempFile> = None;
     let mut last_err: Option<anyhow::Error> = None;
     for name in &video_names {
         let url = format!("{base}/{name}");
-        match probe(client, &url, request_timeout).await {
+        match probe(client, &url, rendition_timeout).await {
             Some(Some(len)) if len.saturating_add(AUDIO_RESERVE) > max_total => {
                 last_err = Some(TooLarge(len).into());
                 continue;
@@ -254,7 +257,7 @@ pub async fn fetch_reddit_video(client: &Client, ffmpeg: &str, id: &str, max_tot
             None if trusted => {} // listed in the manifest: try it even if HEAD is refused
             None => continue,
         }
-        match download(client, &url, max_total, "mp4", request_timeout).await {
+        match download(client, &url, max_total, "mp4", rendition_timeout).await {
             Ok(t) => {
                 tracing::info!(post_video = %id, rendition = %name, bytes = t.size().await, "video rendition selected");
                 video = Some(t);
@@ -273,10 +276,10 @@ pub async fn fetch_reddit_video(client: &Client, ffmpeg: &str, id: &str, max_tot
     let mut audio: Option<TempFile> = None;
     for name in audio_names.iter().take(3) {
         let url = format!("{base}/{name}");
-        if !trusted && probe(client, &url, request_timeout).await.is_none() {
+        if !trusted && probe(client, &url, rendition_timeout).await.is_none() {
             continue;
         }
-        match download(client, &url, 20 * 1024 * 1024, "mp4", request_timeout).await {
+        match download(client, &url, 20 * 1024 * 1024, "mp4", rendition_timeout).await {
             Ok(a) => {
                 tracing::info!(post_video = %id, rendition = %name, "audio rendition selected");
                 audio = Some(a);
