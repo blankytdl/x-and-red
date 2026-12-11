@@ -329,7 +329,7 @@ impl Cdp {
             }
             "Network.loadingFailed" => {
                 let id = v.pointer("/params/requestId").and_then(Value::as_str).unwrap_or("");
-                let host = self.request_hosts.get(id).map(String::as_str).unwrap_or("unknown-host");
+                let host = self.request_hosts.get(id).cloned().unwrap_or_else(|| "unknown-host".to_string());
                 let error = v.pointer("/params/errorText").and_then(Value::as_str).unwrap_or("network error");
                 let blocked = v.pointer("/params/blockedReason").and_then(Value::as_str);
                 let suffix = blocked.map(|b| format!(", blocked={b}")).unwrap_or_default();
