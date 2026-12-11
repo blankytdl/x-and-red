@@ -246,7 +246,7 @@ impl SeenStore {
                     info!("no remote state yet");
                     st.dirty = had_local; // push a surviving local file to the new state branch
                 } else {
-                    warn!("GitHub backup not configured: state is lost when the instance restarts");
+                    info!(path = %st.path.display(), "GitHub backup disabled; seen state is stored locally and depends on host storage persistence");
                 }
             }
         }
