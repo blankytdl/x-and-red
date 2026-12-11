@@ -7,3 +7,9 @@ logs/
 tmp/
 __pycache__/
 dist/
+lightpanda
+lightpanda.tmp
+reddit-telegram-bot
+x-telegram-bot
+reddit-telegram-bot.new
+x-telegram-bot.new

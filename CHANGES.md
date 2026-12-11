@@ -32,3 +32,11 @@ Every feature that can silently fail now logs. Level `ERROR` = a feature is brok
 - Lightpanda start logs a warning that the real-user checks are only active with `XB_BROWSER_KIND=chromium`.
 - Reddit: `caption link NOT working` (no permalink) and `caption sender NOT found` (no author).
 Tests: X 70 passed, Reddit 72 passed.
+
+## Startup command
+`.gitignore` now ignores the built binaries and Lightpanda that the panel startup command copies into the repo folder.
+
+## A wrong X browser path no longer stops Reddit
+- If `XB_BROWSER_KIND=chromium` is set but `XB_BROWSER_BIN` is missing or wrong, the launcher used to abort everything. Now it prints
+  `WARNING: X ERROR: ...` and starts Reddit normally; X falls back to Lightpanda (which probably cannot run X's JavaScript).
+- New `scripts/install-chrome.sh`: one-time download of chrome-headless-shell (Chrome for Testing, linux64) with a check for missing system libraries.

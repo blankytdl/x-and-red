@@ -298,19 +298,32 @@ def make_plan():
     # ---- helper binaries
     # The X For-you feed can use real Chrome instead of Lightpanda (XB_BROWSER_KIND=chromium + XB_BROWSER_BIN=...).
     x_chrome = for_you and (x_env.get("BROWSER_KIND") or "lightpanda").strip().lower() == "chromium"
+    chrome_path = (x_env.get("BROWSER_BIN") or "").strip()
+    chrome_found = None
+    if x_chrome and any(e.tag == "x" for e in plan.engines):
+        problem = ""
+        if not chrome_path:
+            problem = "XB_BROWSER_KIND=chromium needs XB_BROWSER_BIN=/path/to/chrome-headless-shell"
+        elif not Path(chrome_path).is_file():
+            problem = f"XB_BROWSER_BIN points to {chrome_path}, which does not exist"
+        if problem:
+            # A wrong X browser path must never stop Reddit: X falls back to Lightpanda and says so loudly.
+            plan.warnings.append(f"X ERROR: {problem}. X falls back to Lightpanda, which cannot run X's JavaScript, so the For-you feed will probably not deliver. "
+                                 f"Install Chrome once with: bash {HERE}/scripts/install-chrome.sh")
+            x_chrome = False
+            for eng in plan.engines:
+                if eng.tag == "x":
+                    eng.env["BROWSER_KIND"] = "lightpanda"
+                    eng.env.pop("BROWSER_BIN", None)
+        else:
+            chrome_found = Path(chrome_path)
     # A Chrome path in BROWSER_BIN must never be taken for the Lightpanda binary that Reddit uses.
     lp_hint = env.get("LIGHTPANDA_BIN", "") or ("" if x_chrome else env.get("BROWSER_BIN", ""))
     lp = find_bin("lightpanda", lp_hint)
     plan.helpers = {"lightpanda": lp, "ffmpeg": find_bin("ffmpeg", env.get("FFMPEG_BIN", "")),
                     "ffprobe": find_bin("ffprobe", env.get("FFPROBE_BIN", ""))}
-    if x_chrome and any(e.tag == "x" for e in plan.engines):
-        chrome = (x_env.get("BROWSER_BIN") or "").strip()
-        if not chrome:
-            plan.errors.append("XB_BROWSER_KIND=chromium needs XB_BROWSER_BIN=/path/to/chrome (or chrome-headless-shell).")
-        elif not Path(chrome).is_file():
-            plan.errors.append(f"XB_BROWSER_BIN points to {chrome}, which does not exist. Upload Chrome there or fix the path.")
-        else:
-            plan.helpers["chrome"] = Path(chrome)
+    if x_chrome and chrome_found:
+        plan.helpers["chrome"] = chrome_found
     if lp:
         for eng in plan.engines:
             if eng.tag == "reddit" and not (eng.env.get("LIGHTPANDA_BIN") or "").strip():
