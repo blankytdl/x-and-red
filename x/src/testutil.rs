@@ -319,6 +319,30 @@ setTimeout(() => render([{}]), 3500);
     )
 }
 
+/// A fixture matching the redesigned X timeline: ordinary article elements inside an
+/// urt: list, with the canonical status URL stored on the list-item data-href attribute.
+pub fn x_page_redesigned(posts: &[FakePost]) -> String {
+    let items = posts.iter().map(|p| {
+        let href = if p.no_time {
+            String::new()
+        } else {
+            format!(r#" data-href="/{}/status/{}""#, p.handle, p.id)
+        };
+        let context = if p.context.is_empty() {
+            String::new()
+        } else {
+            format!(r#"<div>{}</div>"#, p.context)
+        };
+        let ad = if p.ad { "<span>Ad</span>" } else { "" };
+        format!(r#"<li{}><article>{}{}{}</article></li>"#, href, context, ad, "")
+    }).collect::<Vec<_>>().join("");
+    format!(
+        r#"<!doctype html><html><head><title>Home / X</title></head><body>
+<main><div role="tablist"><button role="tab" aria-selected="true">For you</button><button role="tab" aria-selected="false">Following</button></div>
+<div id="urt:homeTimeline"><ul>{items}</ul></div></main></body></html>"#
+    )
+}
+
 pub const LOGIN_PAGE: &str = r#"<!doctype html><html><head><title>X</title></head><body><a href="/login">Log in</a></body></html>"#;
 pub const ERROR_PAGE: &str = r#"<!doctype html><html><head><title>X</title></head><body><div data-testid="error-detail">Something went wrong. Try reloading.</div></body></html>"#;
 
