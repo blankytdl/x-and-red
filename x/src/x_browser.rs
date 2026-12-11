@@ -34,26 +34,49 @@ const EXTRACT_JS: &str = r#"(async () => {
   const q = (s, r) => (r || document).querySelector(s);
   const qa = (s, r) => Array.from((r || document).querySelectorAll(s));
   const found = new Map();
-  let maxY = 0, steps = 0;
-  const track = () => { maxY = Math.max(maxY, window.scrollY || window.pageYOffset || 0); };
-  const collect = () => {
-    qa('article[data-testid="tweet"]').forEach(a => {
-      const t = q('a[href*="/status/"] time', a);
-      const link = t && t.closest('a');
-      if (!link) return;
-      const m = (link.getAttribute('href') || '').match(/^\/([A-Za-z0-9_]{1,15})\/status\/(\d+)/);
-      if (!m || found.has(m[2])) return;
-      const ctx = q('[data-testid="socialContext"]', a);
-      const promoted = qa('span', a).some(s => s.children.length === 0 && (s.textContent || '').trim() === 'Ad');
-      found.set(m[2], { id: m[2], handle: m[1], context: ctx ? (ctx.textContent || '').trim().slice(0, 120) : '', promoted: promoted });
-    });
+
+  // X is gradually replacing the old tweet test IDs with ordinary article elements and
+  // urt timeline list items. Keep both layouts supported during the rollout.
+  const timelineRoots = () => {
+    const roots = new Set();
+    qa('article[data-testid="tweet"], article').forEach(el => roots.add(el));
+    qa('div[id^="urt:"] > ul > li').forEach(el => roots.add(el));
+    return Array.from(roots);
   };
+  const parseStatusHref = raw => {
+    if (!raw) return null;
+    const href = String(raw);
+    let m = href.match(/\/([A-Za-z0-9_]{1,15})\/status\/(\d+)(?:[/?#]|$)/i);
+    if (m) return { id: m[2], handle: m[1] };
+    m = href.match(/\/status\/(\d+)(?:[/?#]|$)/i);
+    return m ? { id: m[1], handle: 'i' } : null;
+  };
+  const statusRef = root => {
+    const hrefs = [];
+    // The redesigned client can put the canonical post URL on the card or its parent.
+    let ancestor = root;
+    for (let depth = 0; ancestor && depth < 5 && ancestor !== document.body; depth++, ancestor = ancestor.parentElement) {
+      const value = ancestor.getAttribute && ancestor.getAttribute('data-href');
+      if (value) hrefs.push(value);
+    }
+    qa('[data-href*="/status/"]', root).forEach(el => hrefs.push(el.getAttribute('data-href') || ''));
+    // Prefer the timestamp permalink in the old layout, then any status link.
+    const links = qa('a[href*="/status/"]', root);
+    links.filter(a => q('time', a)).forEach(a => hrefs.push(a.getAttribute('href') || ''));
+    links.forEach(a => hrefs.push(a.getAttribute('href') || ''));
+    for (const href of hrefs) {
+      const parsed = parseStatusHref(href);
+      if (parsed) return parsed;
+    }
+    return null;
+  };
+  const hasTimelinePost = () => timelineRoots().some(root => statusRef(root));
   const bodyText = () => String((document.body && (document.body.innerText || document.body.textContent)) || '');
   const state = () => {
     const href = location.href || '';
     const body = bodyText();
     if (/\/i\/flow\/login|\/login(\?|$|\/)/.test(href) || q('[data-testid="loginButton"]') || q('a[href="/login"]') || q('[data-testid="login"]')) return 'login';
-    if (q('article[data-testid="tweet"]')) return 'ok';
+    if (hasTimelinePost()) return 'ok';
     if (q('[data-testid="error-detail"]') || /something went wrong/i.test(body)) return 'error';
     if (/Rate limit exceeded/i.test(body)) return 'ratelimit';
     if (q('iframe[src*="captcha" i]') || q('[data-testid*="captcha" i]') || q('input[name*="captcha" i]') ||
@@ -62,6 +85,24 @@ const EXTRACT_JS: &str = r#"(async () => {
     if (q('[data-testid="cookieBanner"]') || /before you continue|we use cookies|accept all cookies|cookie preferences|consent preferences/i.test(body)) return 'consent';
     return 'loading';
   };
+  let maxY = 0, steps = 0;
+  const track = () => { maxY = Math.max(maxY, window.scrollY || window.pageYOffset || 0); };
+  const collect = () => {
+    for (const card of timelineRoots()) {
+      const post = statusRef(card);
+      if (!post || found.has(post.id)) continue;
+      const ctx = q('[data-testid="socialContext"]', card) || q('[data-testid*="socialContext"]', card);
+      const promoted = !!q('[data-testid*="promoted" i], [aria-label*="Promoted" i]', card) ||
+        qa('span', card).some(s => s.children.length === 0 && (s.textContent || '').trim() === 'Ad');
+      found.set(post.id, {
+        id: post.id,
+        handle: post.handle,
+        context: ctx ? (ctx.textContent || '').trim().slice(0, 120) : '',
+        promoted: promoted
+      });
+    }
+  };
+
   let st = 'loading';
   for (let waited = 0; waited < WAIT; waited += 500) {
     st = state();
@@ -70,14 +111,18 @@ const EXTRACT_JS: &str = r#"(async () => {
   }
   if (st === 'loading' && !bodyText().trim()) st = 'blank';
   if (st === 'ok') {
-    await pause(700, 1700); // a person looks at the page before touching it
+    await pause(700, 1700);
     if (PICK_TAB) {
-      const fy = qa('[role="tablist"] [role="tab"]').find(t => /^for you$/i.test((t.textContent || '').trim()));
-      if (fy && fy.getAttribute('aria-selected') !== 'true') { fy.click(); await pause(2200, 3400); }
+      const fy = qa('[role="tab"], main button, main a')
+        .find(t => /^for you$/i.test((t.textContent || '').trim()));
+      const cls = fy ? String(fy.className || '') : '';
+      const selected = fy && (fy.getAttribute('aria-selected') === 'true' ||
+        fy.getAttribute('aria-current') === 'page' || fy.getAttribute('data-state') === 'active' ||
+        /(^|\s)(active|selected)(\s|$)/i.test(cls));
+      if (fy && !selected) { fy.click(); await pause(2200, 3400); }
     }
     collect();
     for (let i = 0; i < SCROLLS; i++) {
-      // scroll down about one screen in small uneven steps, like a wheel or a finger, not one jump to the bottom
       const vh = window.innerHeight || 800;
       const total = Math.round(vh * rnd(0.7, 1.0));
       const n = 4 + Math.floor(Math.random() * 3);
@@ -88,22 +133,30 @@ const EXTRACT_JS: &str = r#"(async () => {
         track();
         collect();
       }
-      await pause(1100, 2400); // read for a moment while the next posts load
+      await pause(1100, 2400);
       collect();
-      if (Math.random() < 0.15) { by(-Math.round(vh * rnd(0.1, 0.3))); await pause(500, 1200); } // sometimes glance back up
+      if (Math.random() < 0.15) { by(-Math.round(vh * rnd(0.1, 0.3))); await pause(500, 1200); }
     }
   }
   const nav = window.navigator || {};
+  const legacyCount = qa('article[data-testid="tweet"]').length;
+  const articleCount = qa('article').length;
+  const timelineItemCount = qa('div[id^="urt:"] > ul > li').length;
   const env = { webdriver: nav.webdriver === true, headlessUa: /Headless/i.test(nav.userAgent || ''), ua: String(nav.userAgent || '').slice(0, 140), width: window.innerWidth || 0, height: window.innerHeight || 0, lang: nav.language || '' };
   const signals = {
-    tweetCount: qa('article[data-testid="tweet"]').length,
+    tweetCount: legacyCount || articleCount || timelineItemCount,
+    legacyTweetCount: legacyCount,
+    articleCount: articleCount,
+    timelineItemCount: timelineItemCount,
+    identifiedPostCount: found.size,
+    selectorMode: legacyCount ? 'legacy' : (articleCount || timelineItemCount ? 'redesigned-or-mixed' : 'none'),
     loginControl: !!(q('[data-testid="loginButton"]') || q('a[href="/login"]') || q('[data-testid="login"]')),
     challengeMarker: !!(q('iframe[src*="captcha" i]') || q('[data-testid*="captcha" i]') || q('input[name*="captcha" i]')),
     consentMarker: !!q('[data-testid="cookieBanner"]'),
     errorDetail: !!q('[data-testid="error-detail"]'),
     bodyTextChars: bodyText().length
   };
-  return JSON.stringify({ status: st, url: location.href || '', title: document.title || '', env: env, signals: signals, scroll: { steps: steps, maxY: Math.round(maxY) }, posts: Array.from(found.values()) });
+  return JSON.stringify({ status: st, source: 'dom', url: location.href || '', title: document.title || '', env: env, signals: signals, scroll: { steps: steps, maxY: Math.round(maxY) }, posts: Array.from(found.values()) });
 })()"#;
 
 /// Runs before any page script (Chromium only): removes the usual automation tells. Every step is guarded.
@@ -489,6 +542,18 @@ fn api_route_label(raw: &str) -> String {
     "api-endpoint".to_string()
 }
 
+/// X has used multiple operation names across the Home / For You clients.
+/// Keep the classifier narrow enough to avoid treating search and profile queries as feed responses.
+fn is_home_timeline_route(route: &str) -> bool {
+    if route == "timeline.json" {
+        return true;
+    }
+    let Some(operation) = route.strip_prefix("graphql:") else { return false };
+    let name = operation.to_ascii_lowercase();
+    (name.contains("home") && name.contains("timeline")) ||
+        name.contains("foryou") || name.contains("for_you")
+}
+
 /// API error messages are reduced to fixed categories; response text is never logged.
 fn safe_api_error_category(raw: &str) -> &'static str {
     let s = raw.to_ascii_lowercase();
@@ -717,7 +782,7 @@ impl Cdp {
                     if matches!(host.as_str(), "api.x.com" | "x.com" | "www.x.com" | "abs.twimg.com") && self.request_hosts.len() < 512 {
                         let method = v.pointer("/params/request/method").and_then(Value::as_str).unwrap_or("?");
                         let resource_type = v.pointer("/params/type").and_then(Value::as_str).unwrap_or("resource");
-                        let route = if host == "api.x.com" { api_route_label(url) } else { "resource".to_string() };
+                        let route = if matches!(host.as_str(), "api.x.com" | "x.com" | "www.x.com") { api_route_label(url) } else { "resource".to_string() };
                         self.request_hosts.insert(id.to_string(), RequestInfo {
                             host,
                             method: method.to_string(),
@@ -739,16 +804,15 @@ impl Cdp {
                     .or_else(|| request.map(|r| r.resource_type.clone()))
                     .unwrap_or_else(|| "resource".to_string());
                 let route = request.map(|r| r.route.clone()).unwrap_or_else(|| "unknown-operation".to_string());
-                // Always record X API statuses, including successful responses. Record all HTTP
-                // failures from other hosts too, without ever recording a URL or response body.
-                if host == "api.x.com" || status >= 400 {
+                // Record X API statuses on both the legacy API host and the redesigned web-app host.
+                let is_x_api_host = matches!(host.as_str(), "api.x.com" | "x.com" | "www.x.com");
+                if is_x_api_host || status >= 400 {
                     self.push_diagnostic(format!("HTTP {status} {request_method} from {host} {route} ({resource_type})"));
                 }
-                let is_timeline_response = matches!(route.as_str(), "timeline.json" | "graphql:HomeTimeline" | "graphql:HomeLatestTimeline");
                 let is_relevant_graphql = route.starts_with("graphql:");
-                if host == "api.x.com" && (200..300).contains(&status) &&
+                if is_x_api_host && (200..300).contains(&status) &&
                     request_method != "OPTIONS" && resource_type != "Preflight" &&
-                    (is_timeline_response || is_relevant_graphql) &&
+                    (is_home_timeline_route(&route) || is_relevant_graphql) &&
                     self.api_responses.len() < 16 &&
                     !self.api_responses.iter().any(|r| r.request_id == request_id) {
                     self.api_responses.push(ApiResponseInfo {
@@ -1089,10 +1153,10 @@ async fn navigate_and_extract(cdp: &mut Cdp, target: &str, s: &BrowserSettings, 
     let mut responses = cdp.api_responses.clone();
     // Inspect the two actual home-feed endpoints first; unrelated GraphQL calls often arrive
     // earlier during X's startup and must not consume the limited response-body inspection budget.
-    responses.sort_by_key(|r| match r.route.as_str() {
-        "timeline.json" => 0,
-        "graphql:HomeTimeline" | "graphql:HomeLatestTimeline" => 1,
-        _ => 2,
+    responses.sort_by_key(|r| {
+        if r.route == "timeline.json" { 0 }
+        else if is_home_timeline_route(&r.route) { 1 }
+        else { 2 }
     });
     for response in responses.into_iter().take(8) {
         let body_result = cdp.call(
@@ -1113,7 +1177,7 @@ async fn navigate_and_extract(cdp: &mut Cdp, target: &str, s: &BrowserSettings, 
                 } else { raw.as_bytes().to_vec() };
                 match String::from_utf8(bytes) {
                     Ok(text) => {
-                        if response.route == "graphql:HomeTimeline" || response.route == "graphql:HomeLatestTimeline" {
+                        if is_home_timeline_route(&response.route) {
                             let extracted = parse_home_timeline_api(&text);
                             for item in extracted {
                                 if !api_posts.iter().any(|existing| existing.id == item.id) {
@@ -1380,6 +1444,32 @@ mod tests {
             id: "1234567890123456789".into(),
             reposter: None,
         }]);
+    }
+
+    #[test]
+    fn extraction_script_supports_legacy_and_redesigned_x_timeline_dom() {
+        assert!(EXTRACT_JS.contains("article[data-testid=\\\"tweet\\\"]"));
+        assert!(EXTRACT_JS.contains("div[id^=\\\"urt:\\\"] > ul > li"));
+        assert!(EXTRACT_JS.contains("[data-href*=\\\"/status/\\\"]"));
+        assert!(EXTRACT_JS.contains("qa('article[data-testid=\\\"tweet\\\"], article')"));
+        assert!(EXTRACT_JS.contains("identifiedPostCount"));
+    }
+
+    #[test]
+    fn redesigned_graphql_home_timeline_routes_are_recognized() {
+        assert_eq!(
+            api_route_label("https://x.com/graphql/NEWQUERYID/HomeTimeline?variables=private"),
+            "graphql:HomeTimeline"
+        );
+        assert_eq!(
+            api_route_label("https://www.x.com/graphql/NEWQUERYID/ForYouTimeline?variables=private"),
+            "graphql:ForYouTimeline"
+        );
+        assert!(is_home_timeline_route("graphql:HomeTimeline"));
+        assert!(is_home_timeline_route("graphql:HomeLatestTimeline"));
+        assert!(is_home_timeline_route("graphql:ForYouTimeline"));
+        assert!(!is_home_timeline_route("graphql:SearchTimeline"));
+        assert!(!is_home_timeline_route("graphql:UserByScreenName"));
     }
 
     #[test]
