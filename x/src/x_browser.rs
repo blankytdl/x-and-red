@@ -500,6 +500,7 @@ struct Cdp {
     events: Vec<String>,
     request_hosts: HashMap<String, RequestInfo>,
     api_responses: Vec<ApiResponseInfo>,
+    api_summaries: Vec<String>,
     diagnostics: Vec<String>,
 }
 
@@ -575,8 +576,12 @@ impl Cdp {
                 if host == "api.x.com" || status >= 400 {
                     self.push_diagnostic(format!("HTTP {status} {request_method} from {host} {route} ({resource_type})"));
                 }
-                if host == "api.x.com" && (200..300).contains(&status) && route.starts_with("graphql:") &&
-                    self.api_responses.len() < 6 && !self.api_responses.iter().any(|r| r.request_id == request_id) {
+                let is_timeline_response = matches!(route.as_str(), "timeline.json" | "graphql:HomeTimeline" | "graphql:HomeLatestTimeline");
+                let is_relevant_graphql = route.starts_with("graphql:");
+                if host == "api.x.com" && (200..300).contains(&status) &&
+                    (is_timeline_response || is_relevant_graphql) &&
+                    self.api_responses.len() < 16 &&
+                    !self.api_responses.iter().any(|r| r.request_id == request_id) {
                     self.api_responses.push(ApiResponseInfo {
                         request_id: request_id.to_string(),
                         route,
@@ -651,6 +656,14 @@ impl Cdp {
     fn push_diagnostic(&mut self, message: String) {
         if self.diagnostics.len() < 32 && !self.diagnostics.contains(&message) {
             self.diagnostics.push(message);
+        }
+    }
+
+    fn push_api_summary(&mut self, message: String) {
+        // Keep API payload summaries separate: ordinary network events can fill the 32-item
+        // diagnostic budget before response bodies are inspected.
+        if self.api_summaries.len() < 12 && !self.api_summaries.contains(&message) {
+            self.api_summaries.push(message);
         }
     }
 
@@ -763,7 +776,7 @@ impl Browser {
             for _ in 0..60 {
                 match connect_async(self.ws_url().await).await {
                     Ok((ws, _)) => {
-                        self.cdp = Some(Cdp { ws, next_id: 0, events: Vec::new(), request_hosts: HashMap::new(), api_responses: Vec::new(), diagnostics: Vec::new() });
+                        self.cdp = Some(Cdp { ws, next_id: 0, events: Vec::new(), request_hosts: HashMap::new(), api_responses: Vec::new(), api_summaries: Vec::new(), diagnostics: Vec::new() });
                         if self.s.kind == BrowserKind::Chromium {
                             if let Some(pid) = self.child.as_ref().and_then(Child::id) {
                                 log_process_resource_snapshot(pid);
@@ -892,6 +905,7 @@ async fn navigate_and_extract(cdp: &mut Cdp, target: &str, s: &BrowserSettings, 
     cdp.diagnostics.clear();
     cdp.request_hosts.clear();
     cdp.api_responses.clear();
+    cdp.api_summaries.clear();
     let nav = cdp.call("Page.navigate", json!({ "url": s.url }), sess, step).await?;
     if let Some(err) = nav.get("errorText").and_then(Value::as_str) {
         bail!("navigation failed: {err}");
@@ -902,8 +916,15 @@ async fn navigate_and_extract(cdp: &mut Cdp, target: &str, s: &BrowserSettings, 
     let r = cdp
         .call("Runtime.evaluate", json!({ "expression": js, "returnByValue": true, "awaitPromise": true }), sess, budget)
         .await?;
-    let responses = cdp.api_responses.clone();
-    for response in responses.into_iter().take(6) {
+    let mut responses = cdp.api_responses.clone();
+    // Inspect the two actual home-feed endpoints first; unrelated GraphQL calls often arrive
+    // earlier during X's startup and must not consume the limited response-body inspection budget.
+    responses.sort_by_key(|r| match r.route.as_str() {
+        "timeline.json" => 0,
+        "graphql:HomeTimeline" | "graphql:HomeLatestTimeline" => 1,
+        _ => 2,
+    });
+    for response in responses.into_iter().take(8) {
         let body_result = cdp.call(
             "Network.getResponseBody",
             json!({ "requestId": response.request_id }),
@@ -927,10 +948,17 @@ async fn navigate_and_extract(cdp: &mut Cdp, target: &str, s: &BrowserSettings, 
             }
             Err(_) => "response body unavailable from browser".to_string(),
         };
-        cdp.push_diagnostic(format!(
-            "API response body shape {} {} {} status={}: {}",
+        cdp.push_api_summary(format!(
+            "{} {} {} status={}: {}",
             response.route, response.method, response.resource_type, response.status, summary
         ));
+    }
+    if !cdp.api_summaries.is_empty() {
+        warn!(
+            count = cdp.api_summaries.len(),
+            "X API response summaries (payload content, IDs and raw errors are never logged): {}",
+            cdp.api_summaries.join(" | ")
+        );
     }
     if cdp.diagnostics.is_empty() {
         info!("X browser diagnostics: no failed HTTP responses or JavaScript console errors were captured");
