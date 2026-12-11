@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{anyhow, bail, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::{process::Stdio, time::Duration};
+use std::{collections::HashMap, process::Stdio, time::Duration};
 use tokio::{
     net::TcpStream,
     process::{Child, Command},
@@ -263,6 +263,8 @@ struct Cdp {
     ws: Ws,
     next_id: u64,
     events: Vec<String>,
+    request_hosts: HashMap<String, String>,
+    diagnostics: Vec<String>,
 }
 
 impl Cdp {
@@ -289,12 +291,81 @@ impl Cdp {
                     }
                     return Ok(v.get("result").cloned().unwrap_or(Value::Null));
                 }
-                if let Some(ev) = v.get("method").and_then(Value::as_str) {
-                    if ev.starts_with("Page.") && self.events.len() < 64 {
-                        self.events.push(ev.to_string());
-                    }
+                self.capture_event(&v);
+            }
+        }
+    }
+
+    fn capture_event(&mut self, v: &Value) {
+        let Some(method) = v.get("method").and_then(Value::as_str) else { return };
+        match method {
+            "Page.loadEventFired" | "Page.frameStoppedLoading" => {
+                if self.events.len() < 64 && !self.events.iter().any(|e| e == method) {
+                    self.events.push(method.to_string());
                 }
             }
+            "Network.requestWillBeSent" => {
+                let id = v.pointer("/params/requestId").and_then(Value::as_str);
+                let url = v.pointer("/params/request/url").and_then(Value::as_str);
+                if let (Some(id), Some(url)) = (id, url) {
+                    let host = reqwest::Url::parse(url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or_else(|| "unknown-host".to_string());
+                    self.request_hosts.insert(id.to_string(), host);
+                }
+            }
+            "Network.responseReceived" => {
+                let status = v.pointer("/params/response/status").and_then(Value::as_u64).unwrap_or(0);
+                if status >= 400 {
+                    let url = v.pointer("/params/response/url").and_then(Value::as_str).unwrap_or("");
+                    let host = reqwest::Url::parse(url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or_else(|| "unknown-host".to_string());
+                    let kind = v.pointer("/params/type").and_then(Value::as_str).unwrap_or("resource");
+                    self.push_diagnostic(format!("HTTP {status} from {host} ({kind})"));
+                }
+            }
+            "Network.loadingFailed" => {
+                let id = v.pointer("/params/requestId").and_then(Value::as_str).unwrap_or("");
+                let host = self.request_hosts.get(id).map(String::as_str).unwrap_or("unknown-host");
+                let error = v.pointer("/params/errorText").and_then(Value::as_str).unwrap_or("network error");
+                let blocked = v.pointer("/params/blockedReason").and_then(Value::as_str);
+                let suffix = blocked.map(|b| format!(", blocked={b}")).unwrap_or_default();
+                self.push_diagnostic(format!("request failed for {host}: {error}{suffix}"));
+            }
+            "Runtime.exceptionThrown" => {
+                let text = v.pointer("/params/exceptionDetails/text").and_then(Value::as_str).unwrap_or("JavaScript exception");
+                let url = v.pointer("/params/exceptionDetails/exceptionDetails/stackTrace/callFrames/0/url")
+                    .and_then(Value::as_str)
+                    .or_else(|| v.pointer("/params/exceptionDetails/stackTrace/callFrames/0/url").and_then(Value::as_str))
+                    .unwrap_or("");
+                let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "page".to_string());
+                self.push_diagnostic(format!("JavaScript exception on {host}: {}", text.chars().take(120).collect::<String>()));
+            }
+            "Runtime.consoleAPICalled" => {
+                if v.pointer("/params/type").and_then(Value::as_str) == Some("error") {
+                    let url = v.pointer("/params/stackTrace/callFrames/0/url").and_then(Value::as_str).unwrap_or("");
+                    let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "page".to_string());
+                    self.push_diagnostic(format!("console.error from {host}"));
+                }
+            }
+            "Log.entryAdded" => {
+                let level = v.pointer("/params/entry/level").and_then(Value::as_str).unwrap_or("");
+                if level == "error" || level == "warning" {
+                    let url = v.pointer("/params/entry/url").and_then(Value::as_str).unwrap_or("");
+                    let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "browser".to_string());
+                    self.push_diagnostic(format!("browser log {level} from {host}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_diagnostic(&mut self, message: String) {
+        if self.diagnostics.len() < 32 && !self.diagnostics.contains(&message) {
+            self.diagnostics.push(message);
         }
     }
 
@@ -309,7 +380,9 @@ impl Cdp {
             let Ok(Some(Ok(m))) = timeout(left, self.ws.next()).await else { return false };
             if let Message::Text(t) = m {
                 if let Ok(v) = serde_json::from_str::<Value>(&t) {
-                    if v.get("method").and_then(Value::as_str).is_some_and(|m| names.contains(&m)) {
+                    let matched = v.get("method").and_then(Value::as_str).is_some_and(|m| names.contains(&m));
+                    self.capture_event(&v);
+                    if matched {
                         return true;
                     }
                 }
@@ -405,7 +478,7 @@ impl Browser {
             for _ in 0..60 {
                 match connect_async(self.ws_url().await).await {
                     Ok((ws, _)) => {
-                        self.cdp = Some(Cdp { ws, next_id: 0, events: Vec::new() });
+                        self.cdp = Some(Cdp { ws, next_id: 0, events: Vec::new(), request_hosts: HashMap::new(), diagnostics: Vec::new() });
                         return Ok(());
                     }
                     Err(e) => {
@@ -487,6 +560,8 @@ async fn navigate_and_extract(cdp: &mut Cdp, target: &str, s: &BrowserSettings, 
     let sess = Some(sid.as_str());
     cdp.call("Page.enable", json!({}), sess, step).await?;
     cdp.call("Network.enable", json!({}), sess, step).await?;
+    cdp.call("Runtime.enable", json!({}), sess, step).await?;
+    let _ = cdp.call("Log.enable", json!({}), sess, step).await;
     if s.kind == BrowserKind::Chromium {
         apply_real_user_profile(cdp, sess, step).await;
     }
@@ -507,6 +582,8 @@ async fn navigate_and_extract(cdp: &mut Cdp, target: &str, s: &BrowserSettings, 
         }
     }
     cdp.events.clear();
+    cdp.diagnostics.clear();
+    cdp.request_hosts.clear();
     let nav = cdp.call("Page.navigate", json!({ "url": s.url }), sess, step).await?;
     if let Some(err) = nav.get("errorText").and_then(Value::as_str) {
         bail!("navigation failed: {err}");
@@ -519,6 +596,11 @@ async fn navigate_and_extract(cdp: &mut Cdp, target: &str, s: &BrowserSettings, 
         .await?;
     if let Some(ex) = r.get("exceptionDetails") {
         bail!("extraction script threw: {ex}");
+    }
+    if cdp.diagnostics.is_empty() {
+        info!("X browser diagnostics: no failed HTTP responses or JavaScript console errors were captured");
+    } else {
+        warn!(count = cdp.diagnostics.len(), "X browser diagnostics (URLs and response bodies are intentionally omitted): {}", cdp.diagnostics.join(" | "));
     }
     r["result"]["value"].as_str().map(String::from).ok_or_else(|| anyhow!("extraction returned no string value"))
 }
