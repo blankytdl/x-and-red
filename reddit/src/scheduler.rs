@@ -730,7 +730,7 @@ fn encoded_permalink_json_url(permalink: &str, base: &str) -> Option<String> {
 /// listing endpoint, which avoids the /comments path currently blocked by the
 /// hosting network; retain the previously working comments route and encoded
 /// permalink variants as fallbacks.
-fn gallery_metadata_urls(
+fn submission_json_urls(
     permalink: &str,
     id: &str,
     primary_base: &str,
@@ -782,7 +782,7 @@ fn gallery_metadata_urls(
 /// Compact classification for failed JSON page navigations. The browser layer
 /// returns document text rather than HTTP metadata, so this helps distinguish a
 /// JSON document from an HTML challenge or a rate-limit page in runtime logs.
-fn gallery_response_kind(body: &str) -> &'static str {
+fn submission_response_kind(body: &str) -> &'static str {
     if is_reddit_network_security_block(body) {
         "network_security_block"
     } else if body.to_ascii_lowercase().contains("too many requests") {
@@ -1158,7 +1158,7 @@ impl Scheduler {
             debug!(post = %p.id, "skipping gallery JSON routes: Reddit recently blocked them for this IP");
             Vec::new()
         } else {
-            gallery_metadata_urls(&canonical_permalink, id, &primary_base, &alternate_base)
+            submission_json_urls(&canonical_permalink, id, &primary_base, &alternate_base)
         };
 
         let mut last_error: Option<anyhow::Error> = None;
@@ -1190,7 +1190,7 @@ impl Scheduler {
                 }
             };
 
-            let response_kind = gallery_response_kind(&body);
+            let response_kind = submission_response_kind(&body);
             if response_kind == "network_security_block" {
                 warn!(post = %p.id, route = *route, response_kind, response_bytes = body.len(), "Reddit blocked gallery metadata route");
                 last_error = Some(anyhow::anyhow!("Reddit returned an explicit network-security block page for gallery metadata ({route})"));
@@ -1322,35 +1322,87 @@ impl Scheduler {
     }
 
     /// A crosspost's listing URL points at the original post, so the real media (image, video,
-    /// gallery, link) has to be looked up. Without this, media-only feeds silently dropped them.
+    /// gallery, link) has to be looked up. Use the same JSON route fallbacks as gallery resolution:
+    /// Reddit may reject /by_id while still serving the legacy /comments JSON document.
     async fn resolve_crosspost(&mut self, p: &Post) -> Result<(Media, String)> {
         if p.id.is_empty() || !p.id.chars().all(|c| c.is_ascii_alphanumeric()) {
             bail!("invalid post id for crosspost lookup");
         }
+
         let primary = self.cfg.reddit_base.trim_end_matches('/').to_string();
         let alternate = if primary.contains("old.reddit.com") {
             "https://www.reddit.com".to_string()
         } else {
             "https://old.reddit.com".to_string()
         };
+        let urls = submission_json_urls(&p.permalink, &p.id, &primary, &alternate);
+        // Keep crosspost resolution bounded: the scheduler must still have time to poll
+        // the other subreddits and deliver fresh posts during this cycle.
+        let budget = self.cfg.gallery_resolve_timeout * 3 / 5;
+        let started = Instant::now();
         let mut last_error = anyhow::anyhow!("no crosspost lookup route succeeded");
-        for base in [primary, alternate].iter() {
-            sleep(self.cfg.request_gap).await;
-            let url = format!("{base}/by_id/t3_{}.json?raw_json=1", p.id);
-            match self.browser.fetch_text_with_timeout(&url, self.cfg.gallery_lookup_timeout).await {
-                Ok(body) => match media_from_post_json(&body) {
-                    Ok(found) => return Ok(found),
-                    Err(e) => {
-                        // Shows what Reddit really answered (a block or login page instead of JSON), so a post
-                        // that keeps failing can be diagnosed from the log.
-                        let start: String = body.chars().take(120).map(|c| if c.is_control() { ' ' } else { c }).collect();
-                        warn!(post = %p.id, route = %base, answer_starts_with = %start, "crosspost lookup did not return usable JSON");
-                        last_error = e;
-                    }
-                },
-                Err(e) => last_error = e,
+
+        for (index, (url, route)) in urls.iter().take(4).enumerate() {
+            let left = budget.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            if index > 0 {
+                sleep(self.cfg.request_gap.min(left)).await;
+            }
+            let left = budget.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break;
+            }
+
+            let page_timeout = self.cfg.gallery_lookup_timeout.min(left);
+            if page_timeout < MIN_LOOKUP_ATTEMPT {
+                break;
+            }
+
+            info!(post = %p.id, attempt = index + 1, route = *route, "crosspost metadata lookup started");
+            let body = match self.browser.fetch_text_with_timeout(url, page_timeout).await {
+                Ok(body) => body,
+                Err(error) => {
+                    warn!(post = %p.id, route = *route, reason = %error, "crosspost metadata route failed");
+                    last_error = error;
+                    continue;
+                }
+            };
+
+            let response_kind = submission_response_kind(&body);
+            if response_kind == "rate_limited" {
+                warn!(post = %p.id, route = *route, response_kind, response_bytes = body.len(), "Reddit rate-limited crosspost metadata");
+                last_error = anyhow::anyhow!("Reddit rate-limited crosspost metadata request ({route})");
+                break;
+            }
+
+            match media_from_post_json(&body) {
+                Ok(found) => {
+                    info!(post = %p.id, route = *route, response_kind, "crosspost metadata resolved");
+                    self.json_blocked_until = None;
+                    return Ok(found);
+                }
+                Err(error) => {
+                    let prefix: String = body.chars().take(160)
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .collect();
+                    warn!(
+                        post = %p.id,
+                        route = *route,
+                        response_kind,
+                        response_bytes = body.len(),
+                        preview = %prefix,
+                        reason = %error,
+                        "crosspost metadata response was not usable"
+                    );
+                    last_error = anyhow::anyhow!(
+                        "{error:#}; response kind: {response_kind}; response prefix: {prefix:?}"
+                    );
+                }
             }
         }
+
         Err(last_error)
     }
 
@@ -2046,8 +2098,8 @@ mod tests {
     }
 
     #[test]
-    fn gallery_by_id_route_is_first_and_original_routes_remain_fallbacks() {
-        let urls = gallery_metadata_urls(
+    fn submission_by_id_route_is_first_and_legacy_routes_remain_fallbacks() {
+        let urls = submission_json_urls(
             "https://www.reddit.com/r/MoeDesktop/comments/1y42nx5/my_custom_mogeko_castle_pack/",
             "1y42nx5",
             "https://old.reddit.com",
@@ -2081,12 +2133,12 @@ mod tests {
     }
 
     #[test]
-    fn gallery_response_kind_distinguishes_json_html_blocks_and_rate_limits() {
-        assert_eq!(gallery_response_kind(r#"[{"data":{"children":[]}}]"#), "json_document");
-        assert_eq!(gallery_response_kind("<html><title>Blocked</title></html>"), "html_document");
-        assert_eq!(gallery_response_kind("You've been blocked by network security"), "network_security_block");
-        assert_eq!(gallery_response_kind("Too Many Requests"), "rate_limited");
-        assert_eq!(gallery_response_kind(""), "empty_document");
+    fn submission_response_kind_distinguishes_json_html_blocks_and_rate_limits() {
+        assert_eq!(submission_response_kind(r#"[{"data":{"children":[]}}]"#), "json_document");
+        assert_eq!(submission_response_kind("<html><title>Blocked</title></html>"), "html_document");
+        assert_eq!(submission_response_kind("You've been blocked by network security"), "network_security_block");
+        assert_eq!(submission_response_kind("Too Many Requests"), "rate_limited");
+        assert_eq!(submission_response_kind(""), "empty_document");
     }
 
     #[test]
