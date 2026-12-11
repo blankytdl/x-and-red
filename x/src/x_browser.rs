@@ -564,13 +564,14 @@ impl Cdp {
                 let host = url_host(url);
                 let request_id = v.pointer("/params/requestId").and_then(Value::as_str).unwrap_or("");
                 let request = self.request_hosts.get(request_id);
-                let request_method = request.map(|r| r.method.as_str()).unwrap_or("?");
+                let request_method = request.map(|r| r.method.clone()).unwrap_or_else(|| "?".to_string());
                 let resource_type = v.pointer("/params/type").and_then(Value::as_str)
-                    .or_else(|| request.map(|r| r.resource_type.as_str()))
-                    .unwrap_or("resource");
+                    .map(str::to_string)
+                    .or_else(|| request.map(|r| r.resource_type.clone()))
+                    .unwrap_or_else(|| "resource".to_string());
+                let route = request.map(|r| r.route.clone()).unwrap_or_else(|| "unknown-operation".to_string());
                 // Always record X API statuses, including successful responses. Record all HTTP
                 // failures from other hosts too, without ever recording a URL or response body.
-                let route = request.map(|r| r.route.as_str()).unwrap_or("unknown-operation");
                 if host == "api.x.com" || status >= 400 {
                     self.push_diagnostic(format!("HTTP {status} {request_method} from {host} {route} ({resource_type})"));
                 }
@@ -578,9 +579,9 @@ impl Cdp {
                     self.api_responses.len() < 6 && !self.api_responses.iter().any(|r| r.request_id == request_id) {
                     self.api_responses.push(ApiResponseInfo {
                         request_id: request_id.to_string(),
-                        route: route.to_string(),
-                        method: request_method.to_string(),
-                        resource_type: resource_type.to_string(),
+                        route,
+                        method: request_method,
+                        resource_type,
                         status,
                     });
                 }
@@ -588,10 +589,10 @@ impl Cdp {
             "Network.loadingFailed" => {
                 let id = v.pointer("/params/requestId").and_then(Value::as_str).unwrap_or("");
                 let request = self.request_hosts.get(id);
-                let host = request.map(|r| r.host.as_str()).unwrap_or("unknown-host");
-                let request_method = request.map(|r| r.method.as_str()).unwrap_or("?");
-                let resource_type = request.map(|r| r.resource_type.as_str()).unwrap_or("resource");
-                let route = request.map(|r| r.route.as_str()).unwrap_or("unknown-operation");
+                let host = request.map(|r| r.host.clone()).unwrap_or_else(|| "unknown-host".to_string());
+                let request_method = request.map(|r| r.method.clone()).unwrap_or_else(|| "?".to_string());
+                let resource_type = request.map(|r| r.resource_type.clone()).unwrap_or_else(|| "resource".to_string());
+                let route = request.map(|r| r.route.clone()).unwrap_or_else(|| "unknown-operation".to_string());
                 let raw_error = v.pointer("/params/errorText").and_then(Value::as_str).unwrap_or("");
                 let error = safe_network_error(raw_error);
                 let canceled = v.pointer("/params/canceled").and_then(Value::as_bool).unwrap_or(false);
