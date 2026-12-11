@@ -12,7 +12,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use std::sync::atomic::Ordering;
 use tokio::time::{sleep, timeout, Instant};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 fn cycle_source_totals(account_sources: usize, account_failures: usize, for_you_attempted: bool, for_you_failed: bool) -> (usize, usize) {
     (
@@ -85,6 +85,9 @@ pub struct Scheduler {
     next_account: usize,
     /// The For-you source backs off on its own (a bad cookie must not be retried every cycle).
     fy_backoff: Duration,
+    /// Consecutive failed For-you fetches and the last reason, so a silent backoff never looks like a hang.
+    fy_failures: u32,
+    fy_last_error: String,
     fy_next_try: Option<Instant>,
 }
 
@@ -92,7 +95,7 @@ impl Scheduler {
     pub fn new(cfg: Arc<Config>, http: Client, store: SeenStore, deliverer: Deliverer, health: Arc<Health>, token: CancellationToken) -> Self {
         let sources = Sources::new(http.clone(), cfg.rss_sources.clone());
         let browser = cfg.for_you.as_ref().map(|f| Browser::new(f.browser.clone()));
-        Self { cfg, http, sources, browser, store, deliverer, health, token, fail_counts: HashMap::new(), cycles: 0, penalty: Duration::ZERO, next_account: 0, fy_backoff: Duration::ZERO, fy_next_try: None }
+        Self { cfg, http, sources, browser, store, deliverer, health, token, fail_counts: HashMap::new(), cycles: 0, penalty: Duration::ZERO, next_account: 0, fy_backoff: Duration::ZERO, fy_failures: 0, fy_last_error: String::new(), fy_next_try: None }
     }
 
     pub async fn run(mut self) {
@@ -171,18 +174,33 @@ impl Scheduler {
         if cfg.for_you.is_some() && !self.token.is_cancelled() {
             match self.fy_next_try {
                 Some(t) if Instant::now() < t => {
-                    info!(retry_in_secs = t.saturating_duration_since(Instant::now()).as_secs(), "For you is backing off after a failure");
+                    warn!(
+                        retry_in_secs = t.saturating_duration_since(Instant::now()).as_secs(),
+                        failures_in_a_row = self.fy_failures,
+                        last_error = %self.fy_last_error,
+                        "For you is backing off after a failure; no For-you posts are being forwarded until the retry"
+                    );
                 }
                 _ => {
                     self.health.beat(0);
                     for_you_attempted = true;
                     match self.process_for_you().await {
                         Ok(()) => {
+                            if self.fy_failures > 0 {
+                                info!(after_failures = self.fy_failures, "For you feed works again");
+                            }
                             self.fy_backoff = Duration::ZERO;
+                            self.fy_failures = 0;
+                            self.fy_last_error.clear();
                             self.fy_next_try = None;
                         }
                         Err(e) => {
                             for_you_failed = true;
+                            self.fy_failures += 1;
+                            self.fy_last_error = format!("{e:#}").chars().take(300).collect();
+                            if self.fy_failures >= 3 {
+                                error!(failures_in_a_row = self.fy_failures, "For you feed is NOT working: {e:#}. The intended feature (forwarding your For-you posts) is down; fix the cause above or switch to X_ACCOUNTS");
+                            }
                             self.fy_backoff = next_penalty(self.fy_backoff);
                             self.fy_next_try = Some(Instant::now() + self.fy_backoff);
                             warn!(backoff_secs = self.fy_backoff.as_secs(), "For you feed failed: {e:#}");
@@ -196,6 +214,9 @@ impl Scheduler {
         // Every account feed failed: the RSS instances are probably down or blocking us, so back off.
         // (The For-you source has its own backoff above and must not slow the account feeds.)
         self.penalty = if attempted > 0 && failed == attempted { next_penalty(self.penalty) } else { Duration::ZERO };
+        if attempted > 0 && failed == attempted {
+            error!(accounts = attempted, backoff_secs = self.penalty.as_secs(), "ALL account feeds failed this cycle: no account posts are being forwarded. Check RSS_SOURCES (public Nitter-style instances come and go)");
+        }
         let (sources, failures) = cycle_source_totals(attempted, failed, for_you_attempted, for_you_failed);
         info!(sources, failures, secs = started.elapsed().as_secs(), "cycle summary");
     }

@@ -296,18 +296,31 @@ def make_plan():
             plan.x_entries = x_accts
 
     # ---- helper binaries
-    lp = find_bin("lightpanda", env.get("LIGHTPANDA_BIN", "") or env.get("BROWSER_BIN", ""))
+    # The X For-you feed can use real Chrome instead of Lightpanda (XB_BROWSER_KIND=chromium + XB_BROWSER_BIN=...).
+    x_chrome = for_you and (x_env.get("BROWSER_KIND") or "lightpanda").strip().lower() == "chromium"
+    # A Chrome path in BROWSER_BIN must never be taken for the Lightpanda binary that Reddit uses.
+    lp_hint = env.get("LIGHTPANDA_BIN", "") or ("" if x_chrome else env.get("BROWSER_BIN", ""))
+    lp = find_bin("lightpanda", lp_hint)
     plan.helpers = {"lightpanda": lp, "ffmpeg": find_bin("ffmpeg", env.get("FFMPEG_BIN", "")),
                     "ffprobe": find_bin("ffprobe", env.get("FFPROBE_BIN", ""))}
+    if x_chrome and any(e.tag == "x" for e in plan.engines):
+        chrome = (x_env.get("BROWSER_BIN") or "").strip()
+        if not chrome:
+            plan.errors.append("XB_BROWSER_KIND=chromium needs XB_BROWSER_BIN=/path/to/chrome (or chrome-headless-shell).")
+        elif not Path(chrome).is_file():
+            plan.errors.append(f"XB_BROWSER_BIN points to {chrome}, which does not exist. Upload Chrome there or fix the path.")
+        else:
+            plan.helpers["chrome"] = Path(chrome)
     if lp:
         for eng in plan.engines:
             if eng.tag == "reddit" and not (eng.env.get("LIGHTPANDA_BIN") or "").strip():
                 eng.env["LIGHTPANDA_BIN"] = str(lp)
-            if eng.tag == "x" and not ((eng.env.get("BROWSER_BIN") or eng.env.get("LIGHTPANDA_BIN") or "").strip()):
+            if eng.tag == "x" and not x_chrome and not ((eng.env.get("BROWSER_BIN") or eng.env.get("LIGHTPANDA_BIN") or "").strip()):
                 eng.env["BROWSER_BIN"] = str(lp)
     else:
+        x_needs_lp = for_you and not x_chrome and any(e.tag == "x" for e in plan.engines)
         needs = [n for n, on in (("Reddit", any(e.tag == "reddit" for e in plan.engines)),
-                                 ("the X For-you feed", for_you and any(e.tag == "x" for e in plan.engines))) if on]
+                                 ("the X For-you feed", x_needs_lp)) if on]
         if needs:
             plan.errors.append("The lightpanda browser binary was not found (needed for " + " and ".join(needs) + "). "
                                "Upload it next to launcher.py or set LIGHTPANDA_BIN.")

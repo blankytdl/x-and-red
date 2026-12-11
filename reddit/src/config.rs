@@ -45,7 +45,7 @@ impl SpoilerMode {
     }
 }
 
-/// Mirrors the Python bot's INCLUDE_TITLE / INCLUDE_FOOTER / INCLUDE_REDDIT_LINK.
+/// INCLUDE_TITLE shows the title, INCLUDE_FOOTER the sender's name, INCLUDE_REDDIT_LINK makes that name a link to the post.
 #[derive(Clone, Copy, Debug)]
 pub struct CaptionOpts {
     pub title: bool,
@@ -477,12 +477,10 @@ impl Config {
             // ALLOW_NSFW is the preferred name; the older INCLUDE_NSFW keeps working. Default: allowed.
             include_nsfw: first(get, &["ALLOW_NSFW", "INCLUDE_NSFW"]).map(|v| truthy(&v)).unwrap_or(true),
             dedupe_media: flag(get, "DEDUPE_MEDIA", true),
-            // Keep Reddit captions concise. Ignore legacy footer/link variables so an old .env
-            // cannot re-enable the subreddit/user footer or the "Open on Reddit" link.
             caption: CaptionOpts {
                 title: flag(get, "INCLUDE_TITLE", true),
-                footer: false,
-                link: false,
+                footer: flag(get, "INCLUDE_FOOTER", true),
+                link: flag(get, "INCLUDE_REDDIT_LINK", true),
             },
             recycle_cycles: num(get, "BROWSER_RECYCLE_CYCLES", 12u64)?.max(1),
             seen_cap: num(get, "SEEN_CAP", 20000usize)?.clamp(100, 30000),
@@ -646,9 +644,7 @@ mod tests {
         assert!(c.subs[0].media_only); // SKIP_TEXT_ONLY_POSTS defaults to true there
         assert_eq!(c.subs[0].limit, 12);
         assert_eq!(c.flush_min.as_secs(), 60);
-        assert!(c.caption.title && !c.caption.footer && !c.caption.link);
-        let legacy = cfg(&[("TELEGRAM_BOT_TOKEN", "x"), ("INCLUDE_FOOTER", "true"), ("INCLUDE_REDDIT_LINK", "true")], false).unwrap();
-        assert!(!legacy.caption.footer && !legacy.caption.link);
+        assert!(c.caption.title && c.caption.footer && c.caption.link);
     }
 
     #[test]

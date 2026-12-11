@@ -1,0 +1,34 @@
+# Changes in this build
+
+## Reddit captions
+- Telegram posts now contain only the title and the sender's name; the name is a link that opens the post.
+- No subreddit, no `u/`, no "Open on Reddit". `INCLUDE_FOOTER` shows the sender line, `INCLUDE_REDDIT_LINK` makes it a link.
+- A crosspost lookup that does not return JSON now logs the first characters of what came back (`answer_starts_with`).
+
+## X engine: looks like a normal desktop browser (Chromium mode)
+- Real Chrome user-agent of the same version as the running engine (no "HeadlessChrome"), matching client hints, 1366x900 window, en-US.
+- No automation flag, `navigator.webdriver` is false, `window.chrome` exists.
+- The page script waits, scrolls about one screen in small uneven steps, pauses to "read" and sometimes scrolls back up.
+  Reposter detection (`socialContext` -> "Name reposted") is unchanged.
+- Chromium now gets a fresh profile folder per start (a stale lock from a killed Chrome made every restart fail) and it is deleted on stop.
+- Only `Page.*` browser events are remembered: a real X page fires hundreds of network events and the old cap of 64 could hide the load event.
+- `chrome-headless-shell` is detected and not given `--headless=new`.
+- Scroll time budget raised to match the slower pace.
+
+## Launcher
+- `XB_BROWSER_KIND=chromium` no longer demands the Lightpanda binary for X, checks that `XB_BROWSER_BIN` exists, and a Chrome path
+  can no longer be mistaken for the Lightpanda binary that Reddit uses.
+
+Tests: X 69 passed (including the real-Lightpanda browser tests), Reddit 72 passed. Not tested: real x.com, real Chrome.
+
+## Error logs for intended features
+Every feature that can silently fail now logs. Level `ERROR` = a feature is broken, `WARN` = degraded.
+- `real-user profile NOT fully applied ... Failed steps: ...` lists each browser setting Chrome refused (user agent, window size, language, automation cover). On success: `real-user profile applied`.
+- After each For-you read the page itself is checked: `navigator.webdriver is true`, user agent still says Headless, wrong window width, and `human-like scrolling NOT working` (page never moved) are each logged as an error.
+- `repost detection NOT working for this label: "..."` when X shows a repost label the bot cannot read (for example a non-English UI), instead of silently dropping the reposter's name.
+- `For you page read posts=.. reposts=.. ads=.. scrolled_px=.. features_ok=..` is logged on every successful read.
+- `For you is backing off` now includes `failures_in_a_row` and `last_error`, so a backoff no longer looks like a hang. After 3 failures in a row an `ERROR` says the feature is down. `For you feed works again` is logged on recovery.
+- `ALL account feeds failed this cycle` when every X_ACCOUNTS feed fails.
+- Lightpanda start logs a warning that the real-user checks are only active with `XB_BROWSER_KIND=chromium`.
+- Reddit: `caption link NOT working` (no permalink) and `caption sender NOT found` (no author).
+Tests: X 70 passed, Reddit 72 passed.

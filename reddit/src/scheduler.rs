@@ -37,20 +37,24 @@ fn trunc(s: &str, n: usize) -> String {
     }
 }
 
-/// Same layout as the Python bot: title / "r/sub • u/author" / "Open on Reddit" link, blank-line
-/// separated. Telegram's caption limit is 1024 chars after parsing; we stay under 1000 raw chars.
+/// Caption layout: the post title, then the sender's name as a link that opens the post. Nothing else:
+/// no "r/sub", no "u/" prefix and no "Open on Reddit" text. `footer` shows the sender line and `link`
+/// turns the name into a link to the post (without `link` the name is plain text). Telegram's caption
+/// limit is 1024 chars after parsing; we stay under 1000 raw chars.
 pub fn caption(p: &Post, spoiler: bool, o: CaptionOpts) -> String {
     let mut tail: Vec<String> = Vec::new();
-    if o.footer {
-        let mut f = String::new();
-        if !p.subreddit.is_empty() {
-            f.push_str(&format!("r/{} • ", esc(&p.subreddit)));
+    if o.footer || o.link {
+        let name = p.author.trim();
+        let name = if name.is_empty() { "post" } else { name };
+        let text = esc(name);
+        let href = esc(p.permalink.trim()).replace('"', "&quot;");
+        if o.link && href.is_empty() {
+            warn!(post = %p.id, "caption link NOT working: this post has no permalink, so the sender name cannot link to it");
         }
-        f.push_str(&format!("u/{}", esc(&p.author)));
-        tail.push(f);
-    }
-    if o.link {
-        tail.push(format!("<a href=\"{}\">Open on Reddit</a>", esc(&p.permalink).replace('"', "&quot;")));
+        if p.author.trim().is_empty() {
+            warn!(post = %p.id, "caption sender NOT found: the post has no author name, showing \"post\" instead");
+        }
+        tail.push(if o.link && !href.is_empty() { format!("<a href=\"{href}\">{text}</a>") } else { text });
     }
     let mut out = String::new();
     for lim in [300usize, 150, 60, 20] {
@@ -1336,7 +1340,13 @@ impl Scheduler {
             match self.browser.fetch_text_with_timeout(&url, self.cfg.gallery_lookup_timeout).await {
                 Ok(body) => match media_from_post_json(&body) {
                     Ok(found) => return Ok(found),
-                    Err(e) => last_error = e,
+                    Err(e) => {
+                        // Shows what Reddit really answered (a block or login page instead of JSON), so a post
+                        // that keeps failing can be diagnosed from the log.
+                        let start: String = body.chars().take(120).map(|c| if c.is_control() { ' ' } else { c }).collect();
+                        warn!(post = %p.id, route = %base, answer_starts_with = %start, "crosspost lookup did not return usable JSON");
+                        last_error = e;
+                    }
                 },
                 Err(e) => last_error = e,
             }
@@ -1945,10 +1955,18 @@ mod tests {
     }
 
     #[test]
-    fn caption_matches_python_layout_and_marks_spoilers() {
+    fn caption_is_title_plus_sender_linked_to_the_post_and_marks_spoilers() {
         let o = CaptionOpts { title: true, footer: true, link: true };
         let c = caption(&post("Hello", false), false, o);
-        assert_eq!(c, "Hello\n\nr/anime • u/bob\n\n<a href=\"https://www.reddit.com/r/x/comments/a/\">Open on Reddit</a>");
+        assert_eq!(c, "Hello\n\n<a href=\"https://www.reddit.com/r/x/comments/a/\">bob</a>");
+        let lc = c.to_ascii_lowercase();
+        assert!(!lc.contains("open on") && !lc.contains("r/anime") && !lc.contains("u/bob"), "no visible Reddit wording: {c}");
+        // without the link option the sender is plain text
+        assert_eq!(caption(&post("Hello", false), false, CaptionOpts { title: true, footer: true, link: false }), "Hello\n\nbob");
+        // a missing sender still gives a clickable text
+        let mut anon = post("Hello", false);
+        anon.author = "  ".into();
+        assert_eq!(caption(&anon, false, o), "Hello\n\n<a href=\"https://www.reddit.com/r/x/comments/a/\">post</a>");
         assert!(caption(&post(&"<".repeat(2000), false), false, o).chars().count() <= 1024);
         let s = caption(&post("Big twist", true), true, o);
         assert!(s.starts_with("<tg-spoiler>Big twist</tg-spoiler>"));
@@ -2145,11 +2163,11 @@ mod tests {
         let o = CaptionOpts { title: true, footer: true, link: false };
         let mut p = post("Hello", false);
         p.nsfw = true;
-        assert_eq!(caption(&p, false, o), "[NSFW] Hello\n\nr/anime • u/bob");
+        assert_eq!(caption(&p, false, o), "[NSFW] Hello\n\nbob");
         // spoiler wrapping stays inside the label
         assert!(caption(&p, true, o).starts_with("[NSFW] <tg-spoiler>Hello</tg-spoiler>"));
         // SFW captions are unchanged; no caption at all stays empty
-        assert_eq!(caption(&post("Hello", false), false, o), "Hello\n\nr/anime • u/bob");
+        assert_eq!(caption(&post("Hello", false), false, o), "Hello\n\nbob");
         assert_eq!(caption(&p, false, CaptionOpts { title: false, footer: false, link: false }), "");
         assert!(caption(&{ let mut long = post(&"x".repeat(5000), false); long.nsfw = true; long }, false, o).chars().count() <= 1024);
     }

@@ -114,7 +114,7 @@ SPOILER_MODE=mark                               # mark | skip | ignore
   (these three were hardcoded in `config.py`; now env vars). Each subreddit is fetched independently and its own
   `_LIMIT` is honoured; there is no shared combined-page limit.
 - **Local state only:** existing host state is loaded from `STATE_PATH`. There is no GitHub API integration or remote backup. Back up the JSON file yourself before deleting or recreating the server. If the state file is missing, the first run seeds existing Reddit posts instead of sending the whole backlog (`SEND_BACKLOG_ON_FIRST_RUN=true` changes this).
-- **Same caption layout:** title / `r/sub • u/author` / "Open on Reddit" link. Spoiler detection keeps the Python heuristics
+- **Caption layout:** the post title, then the sender's name as a link that opens the post. No subreddit, no `u/`, no "Reddit" wording (`INCLUDE_FOOTER` shows the sender line, `INCLUDE_REDDIT_LINK` makes the name a link). Spoiler detection keeps the Python heuristics
   (title `[spoiler`/`(spoiler)`, flair) plus old.reddit's spoiler stamp. Seen-tracking is per destination channel, like `channel_seen`.
 - **Tall/wide images** are padded with white to stay under Telegram's 20:1 limit (as the Pillow code did), via `ffmpeg`.
 - **Intentional differences:** it reads old.reddit through a real browser instead of RSS; polls every 15 min (your spec) instead of each sub every ≥75 s;
