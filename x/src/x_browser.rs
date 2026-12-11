@@ -194,8 +194,6 @@ pub fn repost_label(context: &str) -> Option<String> {
     (!name.is_empty() && name.chars().count() <= 60).then(|| name.to_string())
 }
 
-/// Turns the JSON produced by `EXTRACT_JS` into feed items, or a clear error for login walls etc.
-
 /// Extracts visible tweet IDs and author handles from X's successful HomeTimeline GraphQL response.
 /// It deliberately stops at each top-level tweet_results node so quoted tweets are not forwarded
 /// as separate timeline posts. Promoted entries are excluded; post contents are never logged.
@@ -310,6 +308,7 @@ fn parse_home_timeline_api(raw: &str) -> Vec<FeedItem> {
     out
 }
 
+/// Turns the JSON produced by `EXTRACT_JS` into feed items, or a clear error for login walls etc.
 pub fn parse_page(json: &str) -> Result<Vec<FeedItem>> {
     let v: Value = serde_json::from_str(json).map_err(|e| anyhow!("page script returned invalid JSON: {e}"))?;
     let title = v["title"].as_str().unwrap_or("").chars().take(60).collect::<String>();
@@ -1234,6 +1233,51 @@ mod tests {
         }
         assert!(parse_page("not json").is_err());
         assert!(parse_page("{}").unwrap_err().to_string().contains("did not render"));
+    }
+
+    #[test]
+    fn parses_home_timeline_graphql_posts_without_quotes_or_promoted_items() {
+        let raw = json!({
+            "data": {"home": {"home_timeline_urt": {"instructions": [{
+                "entries": [
+                    {
+                        "entryId": "tweet-111",
+                        "content": {
+                            "socialContext": {"text": "Jane Doe reposted"},
+                            "itemContent": {"tweet_results": {"result": {
+                                "rest_id": "111",
+                                "core": {"user_results": {"result": {"legacy": {"screen_name": "NASA"}}}},
+                                "quoted_status_result": {"result": {
+                                    "rest_id": "999",
+                                    "core": {"user_results": {"result": {"legacy": {"screen_name": "QuotedUser"}}}}
+                                }}
+                            }}}
+                        }
+                    },
+                    {
+                        "entryId": "promoted-tweet-222",
+                        "promotedMetadata": {},
+                        "content": {"itemContent": {"tweet_results": {"result": {
+                            "rest_id": "222",
+                            "core": {"user_results": {"result": {"legacy": {"screen_name": "AdAccount"}}}}
+                        }}}}
+                    },
+                    {
+                        "entryId": "tweet-333",
+                        "content": {"itemContent": {"tweet_results": {"result": {
+                            "rest_id": "333",
+                            "core": {"user_results": {"result": {"legacy": {"screen_name": "esa"}}}}
+                        }}}}
+                    }
+                ]
+            }]}}}
+        }).to_string();
+
+        let items = parse_home_timeline_api(&raw);
+        assert_eq!(items, vec![
+            FeedItem { handle: "NASA".into(), id: "111".into(), reposter: Some("Jane Doe reposted".into()) },
+            FeedItem { handle: "esa".into(), id: "333".into(), reposter: None },
+        ]);
     }
 
     #[test]
