@@ -126,8 +126,10 @@ impl Cdp {
         if let Some(s) = session {
             msg["sessionId"] = json!(s);
         }
-        self.ws.send(Message::Text(msg.to_string())).await?;
         let deadline = Instant::now() + to;
+        timeout(to, self.ws.send(Message::Text(msg.to_string())))
+            .await
+            .map_err(|_| anyhow!("CDP timeout sending {method}"))??;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let m = timeout(left, self.ws.next())
@@ -238,20 +240,36 @@ impl Browser {
         }
         if self.cdp.is_none() {
             let mut last = None;
-            for _ in 0..60 {
-                match connect_async(self.ws_url().await).await {
-                    Ok((ws, _)) => {
+            // Do not let a dead browser or a stalled localhost socket hold the feed forever.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let ws_url = match timeout(left.min(Duration::from_secs(3)), self.ws_url()).await {
+                    Ok(url) => url,
+                    Err(_) => {
+                        last = Some(anyhow!("timed out discovering browser WebSocket URL"));
+                        continue;
+                    }
+                };
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match timeout(left.min(Duration::from_secs(3)), connect_async(ws_url)).await {
+                    Ok(Ok((ws, _))) => {
                         self.cdp = Some(Cdp { ws, next_id: 0, events: Vec::new() });
                         return Ok(());
                     }
-                    Err(e) => {
-                        last = Some(e);
-                        sleep(Duration::from_millis(500)).await;
-                    }
+                    Ok(Err(e)) => last = Some(anyhow!(e)),
+                    Err(_) => last = Some(anyhow!("timed out connecting to browser CDP")),
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if !left.is_zero() {
+                    sleep(Duration::from_millis(250).min(left)).await;
                 }
             }
             self.shutdown().await;
-            bail!("could not connect to browser CDP: {last:?}");
+            bail!("could not connect to browser CDP within 30s: {last:?}");
         }
         Ok(())
     }
