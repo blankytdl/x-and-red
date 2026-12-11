@@ -48,12 +48,18 @@ const EXTRACT_JS: &str = r#"(async () => {
       found.set(m[2], { id: m[2], handle: m[1], context: ctx ? (ctx.textContent || '').trim().slice(0, 120) : '', promoted: promoted });
     });
   };
+  const bodyText = () => String((document.body && (document.body.innerText || document.body.textContent)) || '');
   const state = () => {
     const href = location.href || '';
+    const body = bodyText();
     if (/\/i\/flow\/login|\/login(\?|$|\/)/.test(href) || q('[data-testid="loginButton"]') || q('a[href="/login"]') || q('[data-testid="login"]')) return 'login';
     if (q('article[data-testid="tweet"]')) return 'ok';
-    if (q('[data-testid="error-detail"]')) return 'error';
-    if (/Rate limit exceeded/i.test((document.body && document.body.textContent) || '')) return 'ratelimit';
+    if (q('[data-testid="error-detail"]') || /something went wrong/i.test(body)) return 'error';
+    if (/Rate limit exceeded/i.test(body)) return 'ratelimit';
+    if (q('iframe[src*="captcha" i]') || q('[data-testid*="captcha" i]') || q('input[name*="captcha" i]') ||
+        /verify (that )?you('re| are) human|confirm you('re| are) not a bot|unusual activity|automated requests|security challenge/i.test(body)) return 'challenge';
+    if (/account (has been )?suspended|your account is suspended/i.test(body)) return 'suspended';
+    if (q('[data-testid="cookieBanner"]') || /before you continue|we use cookies|accept all cookies|cookie preferences|consent preferences/i.test(body)) return 'consent';
     return 'loading';
   };
   let st = 'loading';
@@ -62,6 +68,7 @@ const EXTRACT_JS: &str = r#"(async () => {
     if (st !== 'loading') break;
     await sleep(500);
   }
+  if (st === 'loading' && !bodyText().trim()) st = 'blank';
   if (st === 'ok') {
     await pause(700, 1700); // a person looks at the page before touching it
     if (PICK_TAB) {
@@ -88,7 +95,15 @@ const EXTRACT_JS: &str = r#"(async () => {
   }
   const nav = window.navigator || {};
   const env = { webdriver: nav.webdriver === true, headlessUa: /Headless/i.test(nav.userAgent || ''), ua: String(nav.userAgent || '').slice(0, 140), width: window.innerWidth || 0, height: window.innerHeight || 0, lang: nav.language || '' };
-  return JSON.stringify({ status: st, url: location.href || '', title: document.title || '', env: env, scroll: { steps: steps, maxY: Math.round(maxY) }, posts: Array.from(found.values()) });
+  const signals = {
+    tweetCount: qa('article[data-testid="tweet"]').length,
+    loginControl: !!(q('[data-testid="loginButton"]') || q('a[href="/login"]') || q('[data-testid="login"]')),
+    challengeMarker: !!(q('iframe[src*="captcha" i]') || q('[data-testid*="captcha" i]') || q('input[name*="captcha" i]')),
+    consentMarker: !!q('[data-testid="cookieBanner"]'),
+    errorDetail: !!q('[data-testid="error-detail"]'),
+    bodyTextChars: bodyText().length
+  };
+  return JSON.stringify({ status: st, url: location.href || '', title: document.title || '', env: env, signals: signals, scroll: { steps: steps, maxY: Math.round(maxY) }, posts: Array.from(found.values()) });
 })()"#;
 
 /// Runs before any page script (Chromium only): removes the usual automation tells. Every step is guarded.
@@ -188,7 +203,12 @@ pub fn parse_page(json: &str) -> Result<Vec<FeedItem>> {
         "login" => bail!("X is showing its login page: X_AUTH_TOKEN / X_CT0 are missing, wrong or expired (log in to x.com again and copy fresh cookies)"),
         "error" => bail!("X returned an error page (\"Something went wrong\"); try again later"),
         "ratelimit" => bail!("X answered \"Rate limit exceeded\"; the bot will back off"),
-        _ => bail!("the timeline did not render in time (page title {title:?}); this browser may not be able to run X's JavaScript, see README"),
+        "challenge" => bail!("X is showing an anti-automation or human-verification challenge; check the account in a normal browser"),
+        "consent" => bail!("X is showing a cookie or consent screen instead of the timeline"),
+        "suspended" => bail!("X reports that the account is suspended"),
+        "blank" => bail!("X loaded an empty page with no document text or timeline"),
+        _ => bail!("the timeline did not render in time (page title {title:?}); check the page diagnosis and browser network diagnostics"),
+
     }
     let mut out: Vec<FeedItem> = Vec::new();
     for p in v["posts"].as_array().map(Vec::as_slice).unwrap_or_default() {
@@ -250,6 +270,21 @@ fn log_page_health(json: &str, kind: BrowserKind, scrolls: u32) {
         error!("{p}");
     }
     if let Ok(v) = serde_json::from_str::<Value>(json) {
+        if v["status"].as_str() != Some("ok") {
+            let status = v["status"].as_str().unwrap_or("unknown");
+            let signals = &v["signals"];
+            info!(
+                status,
+                title = %v["title"].as_str().unwrap_or("").chars().take(60).collect::<String>(),
+                tweet_count = signals["tweetCount"].as_u64().unwrap_or(0),
+                login_control = signals["loginControl"].as_bool().unwrap_or(false),
+                challenge_marker = signals["challengeMarker"].as_bool().unwrap_or(false),
+                consent_marker = signals["consentMarker"].as_bool().unwrap_or(false),
+                error_detail = signals["errorDetail"].as_bool().unwrap_or(false),
+                body_text_chars = signals["bodyTextChars"].as_u64().unwrap_or(0),
+                "X page diagnosis (page content is not logged)"
+            );
+        }
         if v["status"].as_str() == Some("ok") {
             let posts = v["posts"].as_array().map(Vec::len).unwrap_or(0);
             let reposts = v["posts"].as_array().map(|a| a.iter().filter(|p| repost_label(p["context"].as_str().unwrap_or("")).is_some()).count()).unwrap_or(0);
@@ -259,11 +294,99 @@ fn log_page_health(json: &str, kind: BrowserKind, scrolls: u32) {
     }
 }
 
+fn url_host(raw: &str) -> String {
+    reqwest::Url::parse(raw)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown-host".to_string())
+}
+
+/// Reduce browser-supplied error text to a short allow-listed category. Raw console text can
+/// contain page data, so it is never copied into diagnostics.
+fn safe_error_category(raw: &str) -> &'static str {
+    let s = raw.to_ascii_lowercase();
+    if s.contains("typeerror") { "TypeError" }
+    else if s.contains("referenceerror") { "ReferenceError" }
+    else if s.contains("syntaxerror") { "SyntaxError" }
+    else if s.contains("networkerror") || s.contains("failed to fetch") || s.contains("load failed") { "network/fetch error" }
+    else if s.contains("aborterror") { "AbortError" }
+    else if s.contains("securityerror") { "SecurityError" }
+    else if s.contains("chunkloaderror") { "ChunkLoadError" }
+    else if s.contains("not implemented") { "unsupported browser API" }
+    else if s.trim().is_empty() { "unspecified JavaScript error" }
+    else { "generic JavaScript error" }
+}
+
+fn safe_network_error(raw: &str) -> &'static str {
+    match raw {
+        "net::ERR_ABORTED" => "net::ERR_ABORTED",
+        "net::ERR_BLOCKED_BY_CLIENT" => "net::ERR_BLOCKED_BY_CLIENT",
+        "net::ERR_BLOCKED_BY_RESPONSE" => "net::ERR_BLOCKED_BY_RESPONSE",
+        "net::ERR_NAME_NOT_RESOLVED" => "net::ERR_NAME_NOT_RESOLVED",
+        "net::ERR_CONNECTION_RESET" => "net::ERR_CONNECTION_RESET",
+        "net::ERR_CONNECTION_REFUSED" => "net::ERR_CONNECTION_REFUSED",
+        "net::ERR_TIMED_OUT" => "net::ERR_TIMED_OUT",
+        "net::ERR_INTERNET_DISCONNECTED" => "net::ERR_INTERNET_DISCONNECTED",
+        "net::ERR_CERT_AUTHORITY_INVALID" => "net::ERR_CERT_AUTHORITY_INVALID",
+        "net::ERR_CERT_DATE_INVALID" => "net::ERR_CERT_DATE_INVALID",
+        _ => "network error (other)",
+    }
+}
+
+fn cookie_presence(v: &Value) -> (bool, bool) {
+    let cookies = v["cookies"].as_array().cloned().unwrap_or_default();
+    let auth = cookies.iter().any(|c| c["name"].as_str() == Some("auth_token"));
+    let ct0 = cookies.iter().any(|c| c["name"].as_str() == Some("ct0"));
+    (auth, ct0)
+}
+
+/// Snapshot the browser process limits and currently open descriptors. Inotify limits are
+/// per-user kernel limits; this reports the process's own inotify descriptors and configured caps.
+fn log_process_resource_snapshot(pid: u32) {
+    let base = format!("/proc/{pid}");
+    let limits = std::fs::read_to_string(format!("{base}/limits")).unwrap_or_default();
+    let nofile = limits.lines().find(|line| line.trim_start().starts_with("Max open files"));
+    let fields: Vec<&str> = nofile.map(|line| line.split_whitespace().collect()).unwrap_or_default();
+    let nofile_soft = fields.get(3).copied().unwrap_or("unknown");
+    let nofile_hard = fields.get(4).copied().unwrap_or("unknown");
+    let mut open_fds = 0u64;
+    let mut inotify_fds = 0u64;
+    if let Ok(entries) = std::fs::read_dir(format!("{base}/fd")) {
+        for entry in entries.flatten() {
+            open_fds += 1;
+            if std::fs::read_link(entry.path()).map(|p| p.to_string_lossy().contains("inotify")).unwrap_or(false) {
+                inotify_fds += 1;
+            }
+        }
+    }
+    let max_instances = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_instances")
+        .unwrap_or_else(|_| "unknown".to_string()).trim().to_string();
+    let max_watches = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+        .unwrap_or_else(|_| "unknown".to_string()).trim().to_string();
+    info!(
+        pid,
+        open_fds,
+        inotify_fds,
+        nofile_soft,
+        nofile_hard,
+        inotify_max_user_instances = %max_instances,
+        inotify_max_user_watches = %max_watches,
+        "Chromium process resource snapshot"
+    );
+}
+
+#[derive(Clone)]
+struct RequestInfo {
+    host: String,
+    method: String,
+    resource_type: String,
+}
+
 struct Cdp {
     ws: Ws,
     next_id: u64,
     events: Vec<String>,
-    request_hosts: HashMap<String, String>,
+    request_hosts: HashMap<String, RequestInfo>,
     diagnostics: Vec<String>,
 }
 
@@ -308,55 +431,78 @@ impl Cdp {
                 let id = v.pointer("/params/requestId").and_then(Value::as_str);
                 let url = v.pointer("/params/request/url").and_then(Value::as_str);
                 if let (Some(id), Some(url)) = (id, url) {
-                    let host = reqwest::Url::parse(url)
-                        .ok()
-                        .and_then(|u| u.host_str().map(str::to_string))
-                        .unwrap_or_else(|| "unknown-host".to_string());
-                    self.request_hosts.insert(id.to_string(), host);
+                    let host = url_host(url);
+                    if matches!(host.as_str(), "api.x.com" | "x.com" | "www.x.com" | "abs.twimg.com") && self.request_hosts.len() < 512 {
+                        let method = v.pointer("/params/request/method").and_then(Value::as_str).unwrap_or("?");
+                        let resource_type = v.pointer("/params/type").and_then(Value::as_str).unwrap_or("resource");
+                        self.request_hosts.insert(id.to_string(), RequestInfo {
+                            host,
+                            method: method.to_string(),
+                            resource_type: resource_type.to_string(),
+                        });
+                    }
                 }
             }
             "Network.responseReceived" => {
                 let status = v.pointer("/params/response/status").and_then(Value::as_u64).unwrap_or(0);
-                if status >= 400 {
-                    let url = v.pointer("/params/response/url").and_then(Value::as_str).unwrap_or("");
-                    let host = reqwest::Url::parse(url)
-                        .ok()
-                        .and_then(|u| u.host_str().map(str::to_string))
-                        .unwrap_or_else(|| "unknown-host".to_string());
-                    let kind = v.pointer("/params/type").and_then(Value::as_str).unwrap_or("resource");
-                    self.push_diagnostic(format!("HTTP {status} from {host} ({kind})"));
+                let url = v.pointer("/params/response/url").and_then(Value::as_str).unwrap_or("");
+                let host = url_host(url);
+                let request_id = v.pointer("/params/requestId").and_then(Value::as_str).unwrap_or("");
+                let request = self.request_hosts.get(request_id);
+                let request_method = request.map(|r| r.method.as_str()).unwrap_or("?");
+                let resource_type = v.pointer("/params/type").and_then(Value::as_str)
+                    .or_else(|| request.map(|r| r.resource_type.as_str()))
+                    .unwrap_or("resource");
+                // Always record X API statuses, including successful responses. Record all HTTP
+                // failures from other hosts too, without ever recording a URL or response body.
+                if host == "api.x.com" || status >= 400 {
+                    self.push_diagnostic(format!("HTTP {status} {request_method} from {host} ({resource_type})"));
                 }
             }
             "Network.loadingFailed" => {
                 let id = v.pointer("/params/requestId").and_then(Value::as_str).unwrap_or("");
-                let host = self.request_hosts.get(id).cloned().unwrap_or_else(|| "unknown-host".to_string());
-                let error = v.pointer("/params/errorText").and_then(Value::as_str).unwrap_or("network error");
+                let request = self.request_hosts.get(id);
+                let host = request.map(|r| r.host.as_str()).unwrap_or("unknown-host");
+                let request_method = request.map(|r| r.method.as_str()).unwrap_or("?");
+                let resource_type = request.map(|r| r.resource_type.as_str()).unwrap_or("resource");
+                let raw_error = v.pointer("/params/errorText").and_then(Value::as_str).unwrap_or("");
+                let error = safe_network_error(raw_error);
+                let canceled = v.pointer("/params/canceled").and_then(Value::as_bool).unwrap_or(false);
                 let blocked = v.pointer("/params/blockedReason").and_then(Value::as_str);
-                let suffix = blocked.map(|b| format!(", blocked={b}")).unwrap_or_default();
-                self.push_diagnostic(format!("request failed for {host}: {error}{suffix}"));
+                if host == "api.x.com" || host == "x.com" || blocked.is_some() {
+                    let suffix = blocked.map(|b| format!(", blocked={b}")).unwrap_or_default();
+                    self.push_diagnostic(format!("request failed for {host} {request_method} ({resource_type}): {error}, canceled={canceled}{suffix}"));
+                }
             }
             "Runtime.exceptionThrown" => {
-                let text = v.pointer("/params/exceptionDetails/text").and_then(Value::as_str).unwrap_or("JavaScript exception");
-                let url = v.pointer("/params/exceptionDetails/exceptionDetails/stackTrace/callFrames/0/url")
-                    .and_then(Value::as_str)
-                    .or_else(|| v.pointer("/params/exceptionDetails/stackTrace/callFrames/0/url").and_then(Value::as_str))
-                    .unwrap_or("");
-                let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "page".to_string());
-                self.push_diagnostic(format!("JavaScript exception on {host}: {}", text.chars().take(120).collect::<String>()));
+                let details = &v["params"]["exceptionDetails"];
+                let raw = details["exception"]["description"].as_str()
+                    .or_else(|| details["text"].as_str()).unwrap_or("");
+                let frame = details["stackTrace"]["callFrames"].as_array().and_then(|a| a.first());
+                let host = frame.and_then(|f| f["url"].as_str()).map(url_host).unwrap_or_else(|| "page".to_string());
+                let line = frame.and_then(|f| f["lineNumber"].as_u64()).map(|n| n + 1);
+                let category = safe_error_category(raw);
+                self.push_diagnostic(format!("JavaScript exception on {host} ({category}){}", line.map(|n| format!(" line={n}")).unwrap_or_default()));
             }
             "Runtime.consoleAPICalled" => {
                 if v.pointer("/params/type").and_then(Value::as_str) == Some("error") {
-                    let url = v.pointer("/params/stackTrace/callFrames/0/url").and_then(Value::as_str).unwrap_or("");
-                    let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "page".to_string());
-                    self.push_diagnostic(format!("console.error from {host}"));
+                    let args = v.pointer("/params/args").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let raw = args.iter().filter_map(|a| a["value"].as_str().or_else(|| a["description"].as_str()))
+                        .collect::<Vec<_>>().join(" ");
+                    let frame = v.pointer("/params/stackTrace/callFrames").and_then(Value::as_array).and_then(|a| a.first());
+                    let host = frame.and_then(|f| f["url"].as_str()).map(url_host).unwrap_or_else(|| "page".to_string());
+                    let line = frame.and_then(|f| f["lineNumber"].as_u64()).map(|n| n + 1);
+                    let category = safe_error_category(&raw);
+                    self.push_diagnostic(format!("console.error on {host} ({category}){}", line.map(|n| format!(" line={n}")).unwrap_or_default()));
                 }
             }
             "Log.entryAdded" => {
                 let level = v.pointer("/params/entry/level").and_then(Value::as_str).unwrap_or("");
                 if level == "error" || level == "warning" {
-                    let url = v.pointer("/params/entry/url").and_then(Value::as_str).unwrap_or("");
-                    let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "browser".to_string());
-                    self.push_diagnostic(format!("browser log {level} from {host}"));
+                    let entry = &v["params"]["entry"];
+                    let host = entry["url"].as_str().map(url_host).unwrap_or_else(|| "browser".to_string());
+                    let category = safe_error_category(entry["text"].as_str().unwrap_or(""));
+                    self.push_diagnostic(format!("browser log {level} on {host} ({category})"));
                 }
             }
             _ => {}
@@ -479,6 +625,11 @@ impl Browser {
                 match connect_async(self.ws_url().await).await {
                     Ok((ws, _)) => {
                         self.cdp = Some(Cdp { ws, next_id: 0, events: Vec::new(), request_hosts: HashMap::new(), diagnostics: Vec::new() });
+                        if self.s.kind == BrowserKind::Chromium {
+                            if let Some(pid) = self.child.as_ref().and_then(Child::id) {
+                                log_process_resource_snapshot(pid);
+                            }
+                        }
                         return Ok(());
                     }
                     Err(e) => {
@@ -581,6 +732,23 @@ async fn navigate_and_extract(cdp: &mut Cdp, target: &str, s: &BrowserSettings, 
             bail!("browser rejected the {name} cookie");
         }
     }
+    match cdp.call("Network.getCookies", json!({ "urls": [s.url] }), sess, step).await {
+        Ok(cookie_result) => {
+            let (auth_present, ct0_present) = cookie_presence(&cookie_result);
+            info!(
+                auth_token_present = auth_present,
+                ct0_present,
+                "X session cookie check (cookie values are never logged)"
+            );
+            if !auth_present {
+                cdp.push_diagnostic("cookie check: auth_token not visible for configured X URL".to_string());
+            }
+            if !ct0_present {
+                cdp.push_diagnostic("cookie check: ct0 not visible for configured X URL".to_string());
+            }
+        }
+        Err(_) => warn!("X session cookie presence check unavailable; cookie values remain hidden"),
+    }
     cdp.events.clear();
     cdp.diagnostics.clear();
     cdp.request_hosts.clear();
@@ -594,13 +762,15 @@ async fn navigate_and_extract(cdp: &mut Cdp, target: &str, s: &BrowserSettings, 
     let r = cdp
         .call("Runtime.evaluate", json!({ "expression": js, "returnByValue": true, "awaitPromise": true }), sess, budget)
         .await?;
-    if let Some(ex) = r.get("exceptionDetails") {
-        bail!("extraction script threw: {ex}");
-    }
     if cdp.diagnostics.is_empty() {
         info!("X browser diagnostics: no failed HTTP responses or JavaScript console errors were captured");
     } else {
-        warn!(count = cdp.diagnostics.len(), "X browser diagnostics (URLs and response bodies are intentionally omitted): {}", cdp.diagnostics.join(" | "));
+        warn!(count = cdp.diagnostics.len(), "X browser diagnostics (cookies, URLs, paths, response bodies, and raw console text are intentionally omitted): {}", cdp.diagnostics.join(" | "));
+    }
+    if let Some(ex) = r.get("exceptionDetails") {
+        let details = &ex["exception"];
+        let raw = details["description"].as_str().or_else(|| ex["text"].as_str()).unwrap_or("");
+        bail!("extraction script threw ({})", safe_error_category(raw));
     }
     r["result"]["value"].as_str().map(String::from).ok_or_else(|| anyhow!("extraction returned no string value"))
 }
@@ -694,12 +864,36 @@ mod tests {
 
     #[test]
     fn explains_login_error_ratelimit_and_unrendered_pages() {
-        for (status, needle) in [("login", "X_AUTH_TOKEN"), ("error", "Something went wrong"), ("ratelimit", "Rate limit"), ("loading", "did not render")] {
+        for (status, needle) in [
+            ("login", "X_AUTH_TOKEN"),
+            ("error", "Something went wrong"),
+            ("ratelimit", "Rate limit"),
+            ("challenge", "verification challenge"),
+            ("consent", "consent screen"),
+            ("suspended", "account is suspended"),
+            ("blank", "empty page"),
+            ("loading", "did not render"),
+        ] {
             let e = parse_page(&page(status, json!([]))).unwrap_err().to_string();
             assert!(e.contains(needle), "{status}: {e}");
         }
         assert!(parse_page("not json").is_err());
         assert!(parse_page("{}").unwrap_err().to_string().contains("did not render"));
+    }
+
+    #[test]
+    fn browser_diagnostics_are_redacted_to_safe_categories() {
+        assert_eq!(safe_error_category("TypeError: user secret data"), "TypeError");
+        assert_eq!(safe_error_category("Failed to fetch https://x.com/private/path?token=secret"), "network/fetch error");
+        assert_eq!(safe_error_category("Uncaught Error: private post contents"), "generic JavaScript error");
+        assert_eq!(safe_network_error("net::ERR_ABORTED"), "net::ERR_ABORTED");
+        assert_eq!(safe_network_error("arbitrary server response with secret"), "network error (other)");
+        let (auth, ct0) = cookie_presence(&json!({"cookies":[
+            {"name":"auth_token","value":"must-not-be-logged"},
+            {"name":"ct0","value":"also-secret"}
+        ]}));
+        assert!(auth && ct0);
+        assert_eq!(cookie_presence(&json!({"cookies":[{"name":"lang","value":"en"}]})), (false, false));
     }
 
     #[test]
