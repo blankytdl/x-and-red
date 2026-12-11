@@ -301,6 +301,107 @@ fn url_host(raw: &str) -> String {
         .unwrap_or_else(|| "unknown-host".to_string())
 }
 
+/// Extract only an API operation label. Never return path IDs, handles, query strings or full URLs.
+fn api_route_label(raw: &str) -> String {
+    let Ok(url) = reqwest::Url::parse(raw) else { return "unknown-operation".to_string() };
+    let parts: Vec<&str> = url.path_segments().map(|s| s.collect()).unwrap_or_default();
+    if let Some(i) = parts.iter().position(|p| *p == "graphql") {
+        if let Some(op) = parts.get(i + 2) {
+            if !op.is_empty() && op.len() <= 64 && op.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return format!("graphql:{op}");
+            }
+        }
+    }
+    if let Some(last) = parts.last() {
+        if last.ends_with(".json") && last.len() <= 64 &&
+            last.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+            return last.to_string();
+        }
+    }
+    "api-endpoint".to_string()
+}
+
+/// API error messages are reduced to fixed categories; response text is never logged.
+fn safe_api_error_category(raw: &str) -> &'static str {
+    let s = raw.to_ascii_lowercase();
+    if s.contains("auth") || s.contains("credential") || s.contains("not logged in") { "authentication error" }
+    else if s.contains("rate limit") || s.contains("too many requests") { "rate-limit error" }
+    else if s.contains("forbidden") || s.contains("not permitted") { "permission error" }
+    else if s.contains("suspend") { "account restriction" }
+    else if s.contains("not found") { "not-found error" }
+    else if s.contains("temporarily unavailable") || s.contains("try again") { "temporary server error" }
+    else if s.contains("internal server") { "server error" }
+    else if s.trim().is_empty() { "unspecified API error" }
+    else { "other API error" }
+}
+
+/// Summarize a successful X JSON response without emitting user content, IDs or raw error messages.
+fn api_json_shape_summary(raw: &str) -> String {
+    if raw.len() > 2 * 1024 * 1024 {
+        return format!("JSON body too large to inspect ({} bytes)", raw.len());
+    }
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return format!("body is not parseable JSON ({} bytes)", raw.len());
+    };
+    #[derive(Default)]
+    struct Shape {
+        nodes: usize,
+        instruction_arrays: usize,
+        instructions: usize,
+        entry_arrays: usize,
+        entries: usize,
+        tweet_result_nodes: usize,
+        errors: usize,
+        error_categories: Vec<&'static str>,
+    }
+    fn walk(v: &Value, depth: usize, shape: &mut Shape) {
+        if depth > 32 || shape.nodes >= 50_000 { return; }
+        shape.nodes += 1;
+        match v {
+            Value::Object(map) => for (key, child) in map {
+                match key.as_str() {
+                    "instructions" => if let Some(a) = child.as_array() {
+                        shape.instruction_arrays += 1;
+                        shape.instructions += a.len();
+                    },
+                    "entries" => if let Some(a) = child.as_array() {
+                        shape.entry_arrays += 1;
+                        shape.entries += a.len();
+                    },
+                    "tweet_results" => {
+                        if child.is_object() { shape.tweet_result_nodes += 1; }
+                    },
+                    "errors" => if let Some(a) = child.as_array() {
+                        shape.errors += a.len();
+                        for e in a.iter().take(8) {
+                            let message = e["message"].as_str().unwrap_or("");
+                            let category = safe_api_error_category(message);
+                            if !shape.error_categories.contains(&category) {
+                                shape.error_categories.push(category);
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+                walk(child, depth + 1, shape);
+            },
+            Value::Array(items) => for item in items.iter().take(10_000) { walk(item, depth + 1, shape); },
+            _ => {}
+        }
+    }
+    let mut shape = Shape::default();
+    walk(&value, 0, &mut shape);
+    let root = value.as_object().map(|m| {
+        ["data", "errors", "globalObjects", "timeline"]
+            .into_iter().filter(|k| m.contains_key(*k)).collect::<Vec<_>>().join(",")
+    }).unwrap_or_default();
+    let categories = if shape.error_categories.is_empty() { "none".to_string() } else { shape.error_categories.join(",") };
+    format!(
+        "JSON parsed=true root_keys=[{root}] errors={} error_categories=[{categories}] instruction_arrays={} instructions={} entry_arrays={} entries={} tweet_result_nodes={}",
+        shape.errors, shape.instruction_arrays, shape.instructions, shape.entry_arrays, shape.entries, shape.tweet_result_nodes
+    )
+}
+
 /// Reduce browser-supplied error text to a short allow-listed category. Raw console text can
 /// contain page data, so it is never copied into diagnostics.
 fn safe_error_category(raw: &str) -> &'static str {
@@ -312,6 +413,7 @@ fn safe_error_category(raw: &str) -> &'static str {
     else if s.contains("aborterror") { "AbortError" }
     else if s.contains("securityerror") { "SecurityError" }
     else if s.contains("chunkloaderror") { "ChunkLoadError" }
+    else if s.contains("webgpu") { "WebGPU unavailable" }
     else if s.contains("not implemented") { "unsupported browser API" }
     else if s.trim().is_empty() { "unspecified JavaScript error" }
     else { "generic JavaScript error" }
@@ -380,6 +482,16 @@ struct RequestInfo {
     host: String,
     method: String,
     resource_type: String,
+    route: String,
+}
+
+#[derive(Clone)]
+struct ApiResponseInfo {
+    request_id: String,
+    route: String,
+    method: String,
+    resource_type: String,
+    status: u64,
 }
 
 struct Cdp {
@@ -387,6 +499,7 @@ struct Cdp {
     next_id: u64,
     events: Vec<String>,
     request_hosts: HashMap<String, RequestInfo>,
+    api_responses: Vec<ApiResponseInfo>,
     diagnostics: Vec<String>,
 }
 
@@ -435,10 +548,12 @@ impl Cdp {
                     if matches!(host.as_str(), "api.x.com" | "x.com" | "www.x.com" | "abs.twimg.com") && self.request_hosts.len() < 512 {
                         let method = v.pointer("/params/request/method").and_then(Value::as_str).unwrap_or("?");
                         let resource_type = v.pointer("/params/type").and_then(Value::as_str).unwrap_or("resource");
+                        let route = if host == "api.x.com" { api_route_label(url) } else { "resource".to_string() };
                         self.request_hosts.insert(id.to_string(), RequestInfo {
                             host,
                             method: method.to_string(),
                             resource_type: resource_type.to_string(),
+                            route,
                         });
                     }
                 }
@@ -455,8 +570,19 @@ impl Cdp {
                     .unwrap_or("resource");
                 // Always record X API statuses, including successful responses. Record all HTTP
                 // failures from other hosts too, without ever recording a URL or response body.
+                let route = request.map(|r| r.route.as_str()).unwrap_or("unknown-operation");
                 if host == "api.x.com" || status >= 400 {
-                    self.push_diagnostic(format!("HTTP {status} {request_method} from {host} ({resource_type})"));
+                    self.push_diagnostic(format!("HTTP {status} {request_method} from {host} {route} ({resource_type})"));
+                }
+                if host == "api.x.com" && (200..300).contains(&status) && route.starts_with("graphql:") &&
+                    self.api_responses.len() < 6 && !self.api_responses.iter().any(|r| r.request_id == request_id) {
+                    self.api_responses.push(ApiResponseInfo {
+                        request_id: request_id.to_string(),
+                        route: route.to_string(),
+                        method: request_method.to_string(),
+                        resource_type: resource_type.to_string(),
+                        status,
+                    });
                 }
             }
             "Network.loadingFailed" => {
@@ -465,13 +591,14 @@ impl Cdp {
                 let host = request.map(|r| r.host.as_str()).unwrap_or("unknown-host");
                 let request_method = request.map(|r| r.method.as_str()).unwrap_or("?");
                 let resource_type = request.map(|r| r.resource_type.as_str()).unwrap_or("resource");
+                let route = request.map(|r| r.route.as_str()).unwrap_or("unknown-operation");
                 let raw_error = v.pointer("/params/errorText").and_then(Value::as_str).unwrap_or("");
                 let error = safe_network_error(raw_error);
                 let canceled = v.pointer("/params/canceled").and_then(Value::as_bool).unwrap_or(false);
                 let blocked = v.pointer("/params/blockedReason").and_then(Value::as_str);
                 if host == "api.x.com" || host == "x.com" || blocked.is_some() {
                     let suffix = blocked.map(|b| format!(", blocked={b}")).unwrap_or_default();
-                    self.push_diagnostic(format!("request failed for {host} {request_method} ({resource_type}): {error}, canceled={canceled}{suffix}"));
+                    self.push_diagnostic(format!("request failed for {host} {request_method} {route} ({resource_type}): {error}, canceled={canceled}{suffix}"));
                 }
             }
             "Runtime.exceptionThrown" => {
@@ -500,9 +627,20 @@ impl Cdp {
                 let level = v.pointer("/params/entry/level").and_then(Value::as_str).unwrap_or("");
                 if level == "error" || level == "warning" {
                     let entry = &v["params"]["entry"];
-                    let host = entry["url"].as_str().map(url_host).unwrap_or_else(|| "browser".to_string());
+                    let raw_url = entry["url"].as_str().unwrap_or("");
+                    let host = url_host(raw_url);
+                    let source = if host == "abs.twimg.com" {
+                        reqwest::Url::parse(raw_url).ok().and_then(|u| {
+                            u.path_segments().and_then(|mut s| s.next_back()).map(|name| {
+                                if name.len() <= 80 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+                                    format!("abs.twimg.com/{name}")
+                                } else { "abs.twimg.com/script".to_string() }
+                            })
+                        }).unwrap_or_else(|| host.clone())
+                    } else { host.clone() };
+                    let line = entry["lineNumber"].as_u64().map(|n| n + 1);
                     let category = safe_error_category(entry["text"].as_str().unwrap_or(""));
-                    self.push_diagnostic(format!("browser log {level} on {host} ({category})"));
+                    self.push_diagnostic(format!("browser log {level} on {source} ({category}){}", line.map(|n| format!(" line={n}")).unwrap_or_default()));
                 }
             }
             _ => {}
@@ -624,7 +762,7 @@ impl Browser {
             for _ in 0..60 {
                 match connect_async(self.ws_url().await).await {
                     Ok((ws, _)) => {
-                        self.cdp = Some(Cdp { ws, next_id: 0, events: Vec::new(), request_hosts: HashMap::new(), diagnostics: Vec::new() });
+                        self.cdp = Some(Cdp { ws, next_id: 0, events: Vec::new(), request_hosts: HashMap::new(), api_responses: Vec::new(), diagnostics: Vec::new() });
                         if self.s.kind == BrowserKind::Chromium {
                             if let Some(pid) = self.child.as_ref().and_then(Child::id) {
                                 log_process_resource_snapshot(pid);
@@ -752,6 +890,7 @@ async fn navigate_and_extract(cdp: &mut Cdp, target: &str, s: &BrowserSettings, 
     cdp.events.clear();
     cdp.diagnostics.clear();
     cdp.request_hosts.clear();
+    cdp.api_responses.clear();
     let nav = cdp.call("Page.navigate", json!({ "url": s.url }), sess, step).await?;
     if let Some(err) = nav.get("errorText").and_then(Value::as_str) {
         bail!("navigation failed: {err}");
@@ -762,6 +901,36 @@ async fn navigate_and_extract(cdp: &mut Cdp, target: &str, s: &BrowserSettings, 
     let r = cdp
         .call("Runtime.evaluate", json!({ "expression": js, "returnByValue": true, "awaitPromise": true }), sess, budget)
         .await?;
+    let responses = cdp.api_responses.clone();
+    for response in responses.into_iter().take(6) {
+        let body_result = cdp.call(
+            "Network.getResponseBody",
+            json!({ "requestId": response.request_id }),
+            sess,
+            Duration::from_secs(5),
+        ).await;
+        let summary = match body_result {
+            Ok(body) => {
+                let raw = body["body"].as_str().unwrap_or("");
+                let bytes = if body["base64Encoded"].as_bool() == Some(true) {
+                    use base64::Engine as _;
+                    match base64::engine::general_purpose::STANDARD.decode(raw) {
+                        Ok(decoded) => decoded,
+                        Err(_) => Vec::new(),
+                    }
+                } else { raw.as_bytes().to_vec() };
+                match String::from_utf8(bytes) {
+                    Ok(text) => api_json_shape_summary(&text),
+                    Err(_) => "response body is not UTF-8 JSON".to_string(),
+                }
+            }
+            Err(_) => "response body unavailable from browser".to_string(),
+        };
+        cdp.push_diagnostic(format!(
+            "API response body shape {} {} {} status={}: {}",
+            response.route, response.method, response.resource_type, response.status, summary
+        ));
+    }
     if cdp.diagnostics.is_empty() {
         info!("X browser diagnostics: no failed HTTP responses or JavaScript console errors were captured");
     } else {
@@ -879,6 +1048,43 @@ mod tests {
         }
         assert!(parse_page("not json").is_err());
         assert!(parse_page("{}").unwrap_err().to_string().contains("did not render"));
+    }
+
+    #[test]
+    fn api_route_labels_never_include_ids_or_query_strings() {
+        assert_eq!(
+            api_route_label("https://api.x.com/i/api/graphql/0123456789abcdef/HomeTimeline?variables=private"),
+            "graphql:HomeTimeline"
+        );
+        assert_eq!(
+            api_route_label("https://api.x.com/1.1/search/tweets.json?q=private"),
+            "tweets.json"
+        );
+        assert_eq!(
+            api_route_label("https://api.x.com/1.1/statuses/show/123456789"),
+            "api-endpoint"
+        );
+    }
+
+    #[test]
+    fn api_json_summary_reports_only_structure_and_error_categories() {
+        let raw = json!({
+            "data": {"home": {"home_timeline_urt": {"instructions": [
+                {"type":"TimelineAddEntries","entries":[
+                    {"entryId":"tweet-SECRET-ID","content":{"itemContent":{"tweet_results":{"result":{"legacy":{"full_text":"PRIVATE POST TEXT"}}}}}}
+                ]}
+            ]}}},
+            "errors": [{"message":"Could not authenticate you. secret-token-value"}]
+        }).to_string();
+        let summary = api_json_shape_summary(&raw);
+        assert!(summary.contains("errors=1"), "{summary}");
+        assert!(summary.contains("instructions=1"), "{summary}");
+        assert!(summary.contains("entries=1"), "{summary}");
+        assert!(summary.contains("tweet_result_nodes=1"), "{summary}");
+        assert!(summary.contains("authentication error"), "{summary}");
+        assert!(!summary.contains("PRIVATE POST TEXT"), "{summary}");
+        assert!(!summary.contains("SECRET-ID"), "{summary}");
+        assert!(!summary.contains("secret-token-value"), "{summary}");
     }
 
     #[test]
