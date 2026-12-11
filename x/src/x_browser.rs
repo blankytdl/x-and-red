@@ -195,6 +195,121 @@ pub fn repost_label(context: &str) -> Option<String> {
 }
 
 /// Turns the JSON produced by `EXTRACT_JS` into feed items, or a clear error for login walls etc.
+
+/// Extracts visible tweet IDs and author handles from X's successful HomeTimeline GraphQL response.
+/// It deliberately stops at each top-level tweet_results node so quoted tweets are not forwarded
+/// as separate timeline posts. Promoted entries are excluded; post contents are never logged.
+fn parse_home_timeline_api(raw: &str) -> Vec<FeedItem> {
+    fn tweet_object(mut value: &Value) -> &Value {
+        for _ in 0..4 {
+            if let Some(tweet) = value.get("tweet").filter(|v| v.is_object()) {
+                value = tweet;
+            } else if let Some(result) = value.get("result").filter(|v| v.is_object()) {
+                value = result;
+            } else {
+                break;
+            }
+        }
+        value
+    }
+
+    fn first_string<'a>(values: impl IntoIterator<Item = Option<&'a str>>) -> Option<&'a str> {
+        values.into_iter().flatten().find(|s| !s.is_empty())
+    }
+
+    fn id_and_handle(tweet_results: &Value) -> Option<(String, String)> {
+        let root = tweet_results.get("result").unwrap_or(tweet_results);
+        let tweet = tweet_object(root);
+        let id = first_string([
+            tweet.get("rest_id").and_then(Value::as_str),
+            tweet.pointer("/legacy/id_str").and_then(Value::as_str),
+            tweet.get("id_str").and_then(Value::as_str),
+        ])?;
+        let handle = first_string([
+            tweet.pointer("/core/user_results/result/legacy/screen_name").and_then(Value::as_str),
+            tweet.pointer("/core/user_results/result/screen_name").and_then(Value::as_str),
+            tweet.pointer("/user_results/result/legacy/screen_name").and_then(Value::as_str),
+            tweet.pointer("/legacy/user/screen_name").and_then(Value::as_str),
+        ])?;
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) || !valid_handle(handle) {
+            return None;
+        }
+        Some((id.to_string(), handle.to_string()))
+    }
+
+    fn repost_context(value: &Value) -> Option<String> {
+        let text = value.get("text").and_then(Value::as_str)
+            .or_else(|| value.pointer("/text/text").and_then(Value::as_str))
+            .unwrap_or("");
+        if let Some(label) = repost_label(text) {
+            return Some(label);
+        }
+        let lower = text.to_ascii_lowercase();
+        if !lower.contains("repost") && !lower.contains("retweeted") {
+            return None;
+        }
+        let user = first_string([
+            value.pointer("/contextualUser/username").and_then(Value::as_str),
+            value.pointer("/contextualUser/screen_name").and_then(Value::as_str),
+            value.pointer("/contextualUser/user_results/result/legacy/screen_name").and_then(Value::as_str),
+            value.pointer("/contextualUser/user_results/result/legacy/name").and_then(Value::as_str),
+        ])?;
+        Some(user.to_string())
+    }
+
+    fn walk(value: &Value, promoted: bool, reposter: Option<&str>, out: &mut Vec<FeedItem>, depth: usize) {
+        if depth > 48 || out.len() >= 500 {
+            return;
+        }
+        match value {
+            Value::Object(map) => {
+                let entry_promoted = map.get("entryId").and_then(Value::as_str)
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("promoted"));
+                let is_promoted = promoted || entry_promoted || map.contains_key("promotedMetadata");
+                if is_promoted {
+                    return;
+                }
+
+                let context = map.get("socialContext").and_then(repost_context)
+                    .or_else(|| reposter.map(str::to_string));
+                if let Some(tweet_results) = map.get("tweet_results") {
+                    if let Some((id, handle)) = id_and_handle(tweet_results) {
+                        if !out.iter().any(|item| item.id == id) {
+                            let reposter = context.as_deref().map(|name| {
+                                if name.to_ascii_lowercase().contains("repost") {
+                                    name.to_string()
+                                } else {
+                                    format!("{name} reposted")
+                                }
+                            });
+                            out.push(FeedItem { handle, id, reposter });
+                        }
+                    }
+                    // Do not recurse inside a tweet: quoted tweets are not timeline entries.
+                    return;
+                }
+                for child in map.values() {
+                    walk(child, is_promoted, context.as_deref(), out, depth + 1);
+                }
+            }
+            Value::Array(items) => {
+                for child in items.iter().take(10_000) {
+                    walk(child, promoted, reposter, out, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if raw.len() > 8 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let Ok(value) = serde_json::from_str::<Value>(raw) else { return Vec::new() };
+    let mut out = Vec::new();
+    walk(&value, false, None, &mut out, 0);
+    out
+}
+
 pub fn parse_page(json: &str) -> Result<Vec<FeedItem>> {
     let v: Value = serde_json::from_str(json).map_err(|e| anyhow!("page script returned invalid JSON: {e}"))?;
     let title = v["title"].as_str().unwrap_or("").chars().take(60).collect::<String>();
@@ -245,7 +360,8 @@ pub fn page_health_problems(json: &str, kind: BrowserKind, scrolls: u32) -> Vec<
                 out.push(format!("real-user profile NOT fully working: the window is {w} px wide, expected 1366 (the size override was not applied)"));
             }
         }
-        if ok && scrolls > 0 && v["scroll"]["maxY"].as_u64() == Some(0) {
+        if ok && v["source"].as_str() != Some("api") && v["source"].as_str() != Some("dom+api") &&
+            scrolls > 0 && v["scroll"]["maxY"].as_u64() == Some(0) {
             out.push("human-like scrolling NOT working: the page never moved (scroll position stayed 0), so only the first screen of posts is read".to_string());
         }
     }
@@ -579,6 +695,7 @@ impl Cdp {
                 let is_timeline_response = matches!(route.as_str(), "timeline.json" | "graphql:HomeTimeline" | "graphql:HomeLatestTimeline");
                 let is_relevant_graphql = route.starts_with("graphql:");
                 if host == "api.x.com" && (200..300).contains(&status) &&
+                    request_method != "OPTIONS" && resource_type != "Preflight" &&
                     (is_timeline_response || is_relevant_graphql) &&
                     self.api_responses.len() < 16 &&
                     !self.api_responses.iter().any(|r| r.request_id == request_id) {
@@ -913,9 +1030,10 @@ async fn navigate_and_extract(cdp: &mut Cdp, target: &str, s: &BrowserSettings, 
     if !cdp.wait_event(&["Page.loadEventFired", "Page.frameStoppedLoading"], s.page_timeout.min(Duration::from_secs(45))).await {
         warn!("no load event seen; extracting anyway");
     }
-    let r = cdp
+    let mut r = cdp
         .call("Runtime.evaluate", json!({ "expression": js, "returnByValue": true, "awaitPromise": true }), sess, budget)
         .await?;
+    let mut api_posts: Vec<FeedItem> = Vec::new();
     let mut responses = cdp.api_responses.clone();
     // Inspect the two actual home-feed endpoints first; unrelated GraphQL calls often arrive
     // earlier during X's startup and must not consume the limited response-body inspection budget.
@@ -942,7 +1060,17 @@ async fn navigate_and_extract(cdp: &mut Cdp, target: &str, s: &BrowserSettings, 
                     }
                 } else { raw.as_bytes().to_vec() };
                 match String::from_utf8(bytes) {
-                    Ok(text) => api_json_shape_summary(&text),
+                    Ok(text) => {
+                        if response.route == "graphql:HomeTimeline" || response.route == "graphql:HomeLatestTimeline" {
+                            let extracted = parse_home_timeline_api(&text);
+                            for item in extracted {
+                                if !api_posts.iter().any(|existing| existing.id == item.id) {
+                                    api_posts.push(item);
+                                }
+                            }
+                        }
+                        api_json_shape_summary(&text)
+                    }
                     Err(_) => "response body is not UTF-8 JSON".to_string(),
                 }
             }
@@ -952,6 +1080,35 @@ async fn navigate_and_extract(cdp: &mut Cdp, target: &str, s: &BrowserSettings, 
             "{} {} {} status={}: {}",
             response.route, response.method, response.resource_type, response.status, summary
         ));
+    }
+    if !api_posts.is_empty() {
+        if let Some(page_json) = r.pointer("/result/value").and_then(Value::as_str) {
+            if let Ok(mut page) = serde_json::from_str::<Value>(page_json) {
+                let original_status = page["status"].as_str().unwrap_or("loading").to_string();
+                let mut merged: Vec<Value> = page["posts"].as_array().cloned().unwrap_or_default();
+                for item in &api_posts {
+                    if !merged.iter().any(|p| p["id"].as_str() == Some(item.id.as_str())) {
+                        merged.push(json!({
+                            "id": item.id,
+                            "handle": item.handle,
+                            "context": item.reposter.as_deref().unwrap_or(""),
+                            "promoted": false
+                        }));
+                    }
+                }
+                if !merged.is_empty() && matches!(original_status.as_str(), "loading" | "blank" | "ok") {
+                    page["status"] = json!("ok");
+                    page["source"] = json!(if original_status == "ok" { "dom+api" } else { "api" });
+                    page["posts"] = Value::Array(merged);
+                    if page["signals"].is_object() {
+                        page["signals"]["apiTweetCount"] = json!(api_posts.len());
+                    }
+                    r["result"]["value"] = Value::String(page.to_string());
+                    info!(api_posts = api_posts.len(), posts_total = page["posts"].as_array().map(Vec::len).unwrap_or(0),
+                        "X home timeline recovered from API response");
+                }
+            }
+        }
     }
     if !cdp.api_summaries.is_empty() {
         warn!(
