@@ -498,6 +498,11 @@ fn log_page_health(json: &str, kind: BrowserKind, scrolls: u32) {
                 status,
                 title = %v["title"].as_str().unwrap_or("").chars().take(60).collect::<String>(),
                 tweet_count = signals["tweetCount"].as_u64().unwrap_or(0),
+                legacy_tweet_count = signals["legacyTweetCount"].as_u64().unwrap_or(0),
+                article_count = signals["articleCount"].as_u64().unwrap_or(0),
+                timeline_item_count = signals["timelineItemCount"].as_u64().unwrap_or(0),
+                identified_post_count = signals["identifiedPostCount"].as_u64().unwrap_or(0),
+                selector_mode = signals["selectorMode"].as_str().unwrap_or("unknown"),
                 login_control = signals["loginControl"].as_bool().unwrap_or(false),
                 challenge_marker = signals["challengeMarker"].as_bool().unwrap_or(false),
                 consent_marker = signals["consentMarker"].as_bool().unwrap_or(false),
@@ -510,7 +515,16 @@ fn log_page_health(json: &str, kind: BrowserKind, scrolls: u32) {
             let posts = v["posts"].as_array().map(Vec::len).unwrap_or(0);
             let reposts = v["posts"].as_array().map(|a| a.iter().filter(|p| repost_label(p["context"].as_str().unwrap_or("")).is_some()).count()).unwrap_or(0);
             let ads = v["posts"].as_array().map(|a| a.iter().filter(|p| p["promoted"].as_bool() == Some(true)).count()).unwrap_or(0);
-            info!(posts, reposts, ads, scroll_steps = v["scroll"]["steps"].as_u64().unwrap_or(0), scrolled_px = v["scroll"]["maxY"].as_u64().unwrap_or(0), features_ok = problems.is_empty(), "For you page read");
+            info!(
+                posts, reposts, ads,
+                source = v["source"].as_str().unwrap_or("unknown"),
+                selector_mode = v["signals"]["selectorMode"].as_str().unwrap_or("unknown"),
+                identified_dom_posts = v["signals"]["identifiedPostCount"].as_u64().unwrap_or(0),
+                scroll_steps = v["scroll"]["steps"].as_u64().unwrap_or(0),
+                scrolled_px = v["scroll"]["maxY"].as_u64().unwrap_or(0),
+                features_ok = problems.is_empty(),
+                "For you page read"
+            );
         }
     }
 }
@@ -804,9 +818,11 @@ impl Cdp {
                     .or_else(|| request.map(|r| r.resource_type.clone()))
                     .unwrap_or_else(|| "resource".to_string());
                 let route = request.map(|r| r.route.clone()).unwrap_or_else(|| "unknown-operation".to_string());
-                // Record X API statuses on both the legacy API host and the redesigned web-app host.
+                // Record X API statuses on both the legacy API host and the redesigned web-app host,
+                // but do not fill diagnostics with ordinary home-page documents or static assets.
                 let is_x_api_host = matches!(host.as_str(), "api.x.com" | "x.com" | "www.x.com");
-                if is_x_api_host || status >= 400 {
+                let is_x_api_request = is_x_api_host && (route.starts_with("graphql:") || route.ends_with(".json"));
+                if is_x_api_request || status >= 400 {
                     self.push_diagnostic(format!("HTTP {status} {request_method} from {host} {route} ({resource_type})"));
                 }
                 let is_relevant_graphql = route.starts_with("graphql:");
