@@ -73,7 +73,8 @@ See `.env.example` for everything with defaults. The important ones:
 
 ## Blocking X users (admin code)
 `ADMIN_CODE` ships ready-made as `XBLK-EwQrPbXvAWfujMNtAkiZ9hUZ` in `.env.example`, `docs/x.env.example.orig`
-and `x/render.yaml`; change it if this repo is public. Restart after changing it. The bot then also
+and `x/render.yaml`; change it if this repo is public. The active code is printed to the host log at startup
+(`X admin: ADMIN_CODE=...` in the launcher log and the X engine log). Restart after changing it. The bot then also
 listens for **private messages** to the bot (not channel/group posts: the code would be visible there). Commands:
 
 | Command | Effect |

@@ -33,7 +33,7 @@ Everything is in `.env.example` (about 60 settings, defaults already tuned for a
 | `SUBREDDIT_1..10_NAME` / `_CHAT_ID` | 10 subreddits, each to its own channel (or `SUBREDDITS=a=@c1,b`) |
 | `X_ACCOUNTS=NASA=@c1,esa,...` | up to 10 accounts, optional channel per account |
 | `MEDIA_ONLY`, `MIN_LIKES`, `MAX_AGE_HOURS`, `ALLOW_NSFW` | filters |
-| `ADMIN_CODE` | X engine admin commands (`/block`, `/unblock`, `/blocked`) in a private chat with the bot and a `🚫 Block @user` button under forwarded X posts; ships ready-made in `.env.example` and `x/render.yaml` |
+| `ADMIN_CODE` | X engine admin commands (`/block`, `/unblock`, `/blocked`) in a private chat with the bot and a `🚫 Block @user` button under forwarded X posts; ships ready-made and is printed to the host log at startup |
 | `RD_<NAME>` / `XB_<NAME>` | override any setting for the Reddit / X engine only |
 
 Deliberate default changes: Render-only features off (`SELF_PING_ENABLED`, `HEALTH_ENABLED`), `ALLOW_NSFW=false`,

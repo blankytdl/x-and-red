@@ -274,7 +274,7 @@ pub async fn run(http: Client, cfg: Arc<Config>, blocks: BlockList, wake: Arc<No
         return;
     };
     let tg = Telegram::new(http, cfg.telegram_base.clone(), cfg.telegram_token.clone());
-    info!("admin commands enabled: message the bot privately with /help");
+    info!(admin_code = %admin_code, "admin commands enabled: message the bot privately with /help");
     let mut offset: i64 = 0;
     let mut backoff = 5u64;
     loop {

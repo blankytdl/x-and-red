@@ -37,7 +37,7 @@ USER_STOP = threading.Event()
 OUT_LOCK = threading.Lock()
 
 TRUE = ("1", "true", "yes", "on")
-SECRET_KEYS = ("TELEGRAM_BOT_TOKEN", "X_AUTH_TOKEN", "X_CT0", "REDDIT_SESSION_COOKIE", "GITHUB_TOKEN", "ADMIN_CODE")
+SECRET_KEYS = ("TELEGRAM_BOT_TOKEN", "X_AUTH_TOKEN", "X_CT0", "REDDIT_SESSION_COOKIE", "GITHUB_TOKEN")
 BOT_URL_RE = re.compile(r"bot\d{5,}:[A-Za-z0-9_-]{20,}")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 PLACEHOLDER_RE = re.compile(r"(\.\.\.|your_|<|example|changeme|^123456:)", re.I)
@@ -366,6 +366,9 @@ def print_plan(plan, env_file):
         n_ch = len(channels(plan.x_entries, xd) | ({plan.x_env.get('FOR_YOU_CHAT_ID', '').strip() or xd} if plan.for_you else set()))
         every = plan.x_env.get("POLL_INTERVAL_SECS") or ("600" if plan.for_you else "300")
         log(f"X      : {len(plan.x_entries)} account(s){' + For-you feed' if plan.for_you else ''} -> {n_ch} channel(s), every {every}s")
+        code = (plan.x_env.get("ADMIN_CODE") or "").strip()
+        if code:
+            log(f"X admin: ADMIN_CODE={code} (send /help to the bot in a private chat)")
     for name, p in plan.helpers.items():
         log(f"helper : {name} {'found at ' + str(p) if p else 'not found'}")
     log(f"data   : {plan.data_dir}")
