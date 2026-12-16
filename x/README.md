@@ -72,8 +72,9 @@ See `.env.example` for everything with defaults. The important ones:
 | `ADMIN_CODE` | Optional secret code for Telegram admin commands and the post block button: `/block`, `/unblock`, `/blocked` |
 
 ## Blocking X users (admin code)
-Set `ADMIN_CODE` to a secret value and restart. The bot then also listens for **private messages**
-to the bot (not channel/group posts: the code would be visible there). Commands:
+`ADMIN_CODE` ships ready-made as `XBLK-EwQrPbXvAWfujMNtAkiZ9hUZ` in `.env.example`, `docs/x.env.example.orig`
+and `x/render.yaml`; change it if this repo is public. Restart after changing it. The bot then also
+listens for **private messages** to the bot (not channel/group posts: the code would be visible there). Commands:
 
 | Command | Effect |
 |---|---|

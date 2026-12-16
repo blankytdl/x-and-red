@@ -5,7 +5,7 @@
 - Works across account feeds, reposts and the For-you feed (the resolved FxEmbed author is checked too).
 - Blocked handles live in the existing state file and GitHub backup; skipped posts are marked seen so unblocking does not replay them.
 - Commands are accepted only in private chats with the bot; wrong codes use constant-time comparison and are never logged or echoed. Launcher hides `ADMIN_CODE` in console output.
-- Empty `ADMIN_CODE` keeps the listener off, so existing deployments behave as before.
+- Empty `ADMIN_CODE` keeps the listener off, so existing deployments behave as before; `.env.example`, `docs/x.env.example.orig` and `x/render.yaml` now ship a ready-made `ADMIN_CODE` so the feature works out of the box (change it if the repo is public).
 - Forwarded X posts get an inline `🚫 Block @handle` button under them when `ADMIN_CODE` is set. Pressing it blocks the post's author; in groups/channels only chat admins/creator may press it, in private chats with the bot the owner may. The button turns into `✅ Blocked @handle`; albums get the button in a compact follow-up message because Telegram albums cannot carry inline keyboards.
 
 ## Reddit captions
