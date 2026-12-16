@@ -1,5 +1,13 @@
 # Changes in this build
 
+## X engine: block users on your real X account too
+- Admin `/block`, `/unblock` and the `🚫 Block @handle` post button now also block/unblock the user on the real X account behind `X_AUTH_TOKEN` and `X_CT0` (the same login cookies as the For you feed; `FOR_YOU` does not need to be enabled).
+- X calls use `POST https://api.x.com/1.1/blocks/create.json` and `destroy.json` with the session cookies, `ct0` as `x-csrf-token`, and X's public web bearer token (`X_API_BASE` / `X_BEARER_TOKEN` are optional overrides for tests or if X rotates it). Cookie and bearer values are never logged or sent to Telegram.
+- The bot's block list is still updated first, so forwarded posts stop even if X is down. Replies report both sides (`Blocked @user on X and in the bot.` / `... but the X block failed: ...`), X failures are logged as warnings, `/block` retries the X block on repeat, and `/unblock` also clears an X block the bot did not make. Button callback answers stay within Telegram's 200-character limit.
+- Leaving both cookies empty keeps blocking local to the bot (replies say "in the bot only"); setting only one cookie is a startup error. New tests use a fake X block API to cover success, missing cookies, CSRF/auth failures, unblocking, and header/form assertions.
+- Launcher: treats `X_BEARER_TOKEN` as a secret (redacted, not passed to Reddit), rejects half-configured `X_AUTH_TOKEN`/`X_CT0` pairs with a clear plan error, and the docs/env examples/Render config describe the shared cookies.
+- Tests: X 92 passed, 0 failed.
+
 ## X engine: block X users with an admin code
 - New optional `ADMIN_CODE`: private Telegram commands `/block @user CODE`, `/unblock @user CODE`, `/blocked CODE`, `/help`.
 - Works across account feeds, reposts and the For-you feed (the resolved FxEmbed author is checked too).

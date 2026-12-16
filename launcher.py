@@ -37,7 +37,7 @@ USER_STOP = threading.Event()
 OUT_LOCK = threading.Lock()
 
 TRUE = ("1", "true", "yes", "on")
-SECRET_KEYS = ("TELEGRAM_BOT_TOKEN", "X_AUTH_TOKEN", "X_CT0", "REDDIT_SESSION_COOKIE", "GITHUB_TOKEN")
+SECRET_KEYS = ("TELEGRAM_BOT_TOKEN", "X_AUTH_TOKEN", "X_CT0", "X_BEARER_TOKEN", "REDDIT_SESSION_COOKIE", "GITHUB_TOKEN")
 BOT_URL_RE = re.compile(r"bot\d{5,}:[A-Za-z0-9_-]{20,}")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 PLACEHOLDER_RE = re.compile(r"(\.\.\.|your_|<|example|changeme|^123456:)", re.I)
@@ -260,7 +260,7 @@ def make_plan():
                                "Upload it, or set REDDIT_ENABLED=false.")
         else:
             e = dict(reddit_env)
-            e.pop("X_AUTH_TOKEN", None), e.pop("X_CT0", None), e.pop("GITHUB_TOKEN", None), e.pop("ADMIN_CODE", None)
+            e.pop("X_AUTH_TOKEN", None), e.pop("X_CT0", None), e.pop("X_BEARER_TOKEN", None), e.pop("GITHUB_TOKEN", None), e.pop("ADMIN_CODE", None)
             e.setdefault("STATE_PATH", str(data_dir / "seen_posts.json"))
             e.setdefault("LOG_PATH", str(log_dir / "bot.log"))
             e.setdefault("TEMP_DIR", str(temp_root / "reddit"))
@@ -292,6 +292,8 @@ def make_plan():
                 plan.warnings.append(f"The X browser port clashed with the Reddit browser port {r_port}; X now uses {e['BROWSER_PORT']}.")
             if for_you and not (e.get("X_AUTH_TOKEN", "").strip() and e.get("X_CT0", "").strip()):
                 plan.errors.append("FOR_YOU=true needs both X_AUTH_TOKEN and X_CT0 (cookie values from x.com).")
+            if bool(e.get("X_AUTH_TOKEN", "").strip()) != bool(e.get("X_CT0", "").strip()):
+                plan.errors.append("X account blocking needs both X_AUTH_TOKEN and X_CT0 (or leave both empty to only block inside the bot).")
             plan.engines.append(Engine("x", exe, e, check_args=["check"], log_file=log_dir / "x.log"))
             plan.x_entries = x_accts
 

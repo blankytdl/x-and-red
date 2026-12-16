@@ -20,6 +20,17 @@ use std::{
 
 type Rule = Box<dyn Fn(&str, &str) -> Option<(u16, &'static str)> + Send + Sync>;
 
+/// One request received by the fake X block API (headers kept only for assertions).
+#[derive(Clone, Debug)]
+pub struct XApiRequest {
+    pub path: String,
+    pub body: String,
+    pub authorization: String,
+    pub csrf: String,
+    pub cookie: String,
+    pub user_agent: String,
+}
+
 #[derive(Default)]
 pub struct Mock {
     pub port: u16,
@@ -47,6 +58,10 @@ pub struct Mock {
     pub tg_updates: Mutex<Vec<Value>>,
     /// Status returned by getChatMember, keyed "<chat_id>:<user_id>" (default "member").
     pub tg_member_status: Mutex<HashMap<String, String>>,
+    /// Requests received by the fake X block API (POST /1.1/blocks/create.json / destroy.json).
+    pub x_api_requests: Mutex<Vec<XApiRequest>>,
+    /// path -> (status, JSON body) returned by the fake X block API (default 200 {"id_str":"1"}).
+    pub x_api_responses: Mutex<HashMap<String, (u16, Value)>>,
 }
 
 impl Mock {
@@ -75,8 +90,7 @@ impl Mock {
         self.fx.lock().unwrap().insert(id.to_string(), (status, body));
     }
     /// Queues a private-chat text message update for the fake Telegram getUpdates endpoint.
-    pub fn push_update(&self, text: &str, chat_id: i64) {
-        let mut q = self.tg_updates.lock().unwrap();
+    pub fn push_update(&self, text: &str, chat_id: i64) {        let mut q = self.tg_updates.lock().unwrap();
         let id = q.iter().filter_map(|u| u["update_id"].as_i64()).max().unwrap_or(0) + 1;
         q.push(json!({
             "update_id": id,
@@ -102,6 +116,16 @@ impl Mock {
     }
     pub fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{}", self.port, path)
+    }
+    /// Overrides the response of the fake X block API for an action ("create" or "destroy").
+    pub fn set_x_response(&self, action: &str, status: u16, body: Value) {
+        self.x_api_responses
+            .lock()
+            .unwrap()
+            .insert(format!("/1.1/blocks/{action}.json"), (status, body));
+    }
+    pub fn x_requests(&self) -> Vec<XApiRequest> {
+        self.x_api_requests.lock().unwrap().clone()
     }
 }
 
@@ -138,6 +162,26 @@ async fn handler(State(m): State<Arc<Mock>>, method: Method, uri: Uri, headers: 
             m.cookies.lock().unwrap().push(cookie);
             let html = m.pages.lock().unwrap().get(&format!("/{page}")).cloned().unwrap_or_default();
             reply(200, "text/html; charset=utf-8", html.into_bytes())
+        }
+        ["1.1", "blocks", "create.json"] | ["1.1", "blocks", "destroy.json"] => {
+            let h = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let key = format!("/{}", seg.join("/"));
+            m.x_api_requests.lock().unwrap().push(XApiRequest {
+                path: path.clone(),
+                body: String::from_utf8_lossy(&body).to_string(),
+                authorization: h("authorization"),
+                csrf: h("x-csrf-token"),
+                cookie: h("cookie"),
+                user_agent: h("user-agent"),
+            });
+            let (status, answer) = m
+                .x_api_responses
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .unwrap_or((200, json!({"id_str": "1"})));
+            json_reply(status, answer)
         }
         ["redir_ok"] => Response::builder().status(302).header(header::LOCATION, "/media/a.jpg").body(axum::body::Body::empty()).unwrap(),
         ["redir_bad"] => Response::builder()

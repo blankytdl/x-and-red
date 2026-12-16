@@ -32,6 +32,8 @@ to find post ids. That keeps the page-scraping code tiny.
 3. Copy the **values** of `auth_token` and `ct0` into `X_AUTH_TOKEN` and `X_CT0`.
 4. Treat them like a password: only put them in Render's secret environment variables, never in git.
    Logging out or changing the password invalidates them; then `check` shows the login-page error.
+   The same two cookies let the admin `/block` and `/unblock` commands (and the post block button)
+   block/unblock users on that real X account; leave them empty to keep blocking local to the bot.
 
 ## Quick start
 ```
@@ -60,7 +62,7 @@ See `.env.example` for everything with defaults. The important ones:
 | Variable | Meaning |
 |---|---|
 | `TELEGRAM_BOT_TOKEN`, `DEFAULT_CHAT_ID` | Required |
-| `FOR_YOU`, `X_AUTH_TOKEN`, `X_CT0` | Enable the For you feed and give it the login cookies |
+| `FOR_YOU`, `X_AUTH_TOKEN`, `X_CT0` | Enable the For you feed and give it the login cookies (the same cookies also let admin `/block`/`/unblock` act on your real X account) |
 | `FOR_YOU_CHAT_ID` | Send For you posts to a different channel |
 | `FOR_YOU_MAX_NEW` | Max For-you posts examined per cycle (default 40); posts waiting for `MIN_LIKES` don't count |
 | `X_ACCOUNTS` | `NASA,SpaceX,esa=@otherchannel` |
@@ -83,8 +85,8 @@ visible there). Commands:
 
 | Command | Effect |
 |---|---|
-| `/block @user CODE` | Stop forwarding that X user's posts, reposts and For-you entries |
-| `/unblock @user CODE` | Forward that user again (old skipped posts are not replayed) |
+| `/block @user CODE` | Block that user on X (when cookies are set) and stop forwarding their posts, reposts and For-you entries |
+| `/unblock @user CODE` | Unblock that user on X (when cookies are set) and forward them again (old skipped posts are not replayed) |
 | `/blocked CODE` | List blocked X users |
 | `/help` | Show the command list |
 
@@ -93,6 +95,20 @@ Pressing it blocks that post's author. In a private chat with the bot the owner 
 groups and channels only chat admins/creator may (checked with `getChatMember`), and everyone else
 gets an alert. The button changes to `✅ Blocked @handle` after blocking. Telegram albums cannot
 carry inline keyboards, so an album gets the button in a small follow-up message right below it.
+
+When `X_AUTH_TOKEN` and `X_CT0` are also set (the same login cookies as the For you feed; `FOR_YOU`
+does not need to be enabled), `/block`, `/unblock` and the block button block/unblock the user on
+your **real X account** too, through `POST https://api.x.com/1.1/blocks/create.json` and
+`destroy.json` with the session cookies and X's web bearer token. The bot's block list is always
+updated first, so forwarding stops even if X fails. Replies report both sides: for example
+`Blocked @user on X and in the bot.`, or `Blocked @user in the bot, but the X block failed: ...`
+when X rejects the request (expired cookies, CSRF mismatch, unknown user, rate limit); the bot log
+gets a warning and the local filter stays active. Pressing `/block` again retries the X block, and
+`/unblock` also clears an X block the bot did not make. Without the two cookies, replies say
+`... in the bot only ...` and only the local filter changes; setting just one cookie is a startup
+error. `X_API_BASE` (default `https://api.x.com`) and `X_BEARER_TOKEN` are optional overrides.
+Blocking through a logged-in session uses X's private web API, which is against X's terms and can
+get the account limited or suspended: use a spare account, not your main one.
 
 Several users can be given at once: `/block @a,@b CODE` (the code may come before or after the
 usernames). Usernames are case-insensitive and `@` is optional. A wrong code is rejected and never

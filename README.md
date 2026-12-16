@@ -32,8 +32,9 @@ Everything is in `.env.example` (about 60 settings, defaults already tuned for a
 | `TELEGRAM_BOT_TOKEN`, `DEFAULT_CHAT_ID` | required |
 | `SUBREDDIT_1..10_NAME` / `_CHAT_ID` | 10 subreddits, each to its own channel (or `SUBREDDITS=a=@c1,b`) |
 | `X_ACCOUNTS=NASA=@c1,esa,...` | up to 10 accounts, optional channel per account |
+| `X_AUTH_TOKEN`, `X_CT0` | X login cookies: enable the For you feed with `FOR_YOU=true`, and let admin `/block`/`/unblock` (and the post button) block/unblock users on your real X account; leave both empty to keep blocking inside the bot |
 | `MEDIA_ONLY`, `MIN_LIKES`, `MAX_AGE_HOURS`, `ALLOW_NSFW` | filters |
-| `ADMIN_CODE` | X engine admin commands (`/block`, `/unblock`, `/blocked`) in a private chat with the bot and a `🚫 Block @user` button under forwarded X posts; leave empty for a random 6-word password printed in the host log on each start, or set `off` to disable |
+| `ADMIN_CODE` | X engine admin commands (`/block`, `/unblock`, `/blocked`) in a private chat with the bot and a `🚫 Block @user` button under forwarded X posts; also blocks/unblocks on the real X account when `X_AUTH_TOKEN` and `X_CT0` are set; leave empty for a random 6-word password printed in the host log on each start, or set `off` to disable |
 | `RD_<NAME>` / `XB_<NAME>` | override any setting for the Reddit / X engine only |
 
 Deliberate default changes: Render-only features off (`SELF_PING_ENABLED`, `HEALTH_ENABLED`), `ALLOW_NSFW=false`,
