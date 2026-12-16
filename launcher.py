@@ -367,8 +367,12 @@ def print_plan(plan, env_file):
         every = plan.x_env.get("POLL_INTERVAL_SECS") or ("600" if plan.for_you else "300")
         log(f"X      : {len(plan.x_entries)} account(s){' + For-you feed' if plan.for_you else ''} -> {n_ch} channel(s), every {every}s")
         code = (plan.x_env.get("ADMIN_CODE") or "").strip()
-        if code:
+        if code.lower() in ("off", "disabled"):
+            log("X admin: disabled")
+        elif code:
             log(f"X admin: ADMIN_CODE={code} (send /help to the bot in a private chat)")
+        else:
+            log("X admin: random 6-word ADMIN_CODE will be printed by the X engine below")
     for name, p in plan.helpers.items():
         log(f"helper : {name} {'found at ' + str(p) if p else 'not found'}")
     log(f"data   : {plan.data_dir}")

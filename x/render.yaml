@@ -27,10 +27,10 @@ services:
         sync: false
       - key: X_CT0
         sync: false
-      # Ready-made admin code for the block commands and post block button.
-      # Change it if this repo is public; anyone with it can manage the block list.
+      # Leave empty to generate a random 6-word ADMIN_CODE on each start (printed in the X log).
+      # Set a fixed value for your own code, or "off" to disable admin commands and the block button.
       - key: ADMIN_CODE
-        value: "XBLK-EwQrPbXvAWfujMNtAkiZ9hUZ"
+        value: ""
       # Free sources (Nitter-style RSS instances, tried in order)
       - key: RSS_SOURCES
         value: https://xcancel.com

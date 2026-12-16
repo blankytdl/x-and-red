@@ -438,7 +438,12 @@ mod tests {
     async fn env(name: &str, extra: &[(&str, &str)]) -> Env {
         let m = testutil::start().await;
         let state = tmp(name);
-        let sched = build(&m, &state, extra).await;
+        // Forwarding tests focus on scheduler behavior; admin/button tests opt in with their own ADMIN_CODE.
+        let mut pairs = extra.to_vec();
+        if !pairs.iter().any(|(k, _)| *k == "ADMIN_CODE") {
+            pairs.push(("ADMIN_CODE", "off"));
+        }
+        let sched = build(&m, &state, &pairs).await;
         Env { m, sched, state }
     }
 

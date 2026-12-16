@@ -268,7 +268,8 @@ async fn handle_update(update: &Value, tg: &Telegram, admin_code: &str, blocks: 
     }
 }
 
-/// Long-polls Telegram for private messages while the bot runs. Never logs message text or the code.
+/// Long-polls Telegram for private messages while the bot runs. Never logs message text or wrong codes;
+/// the active admin code is logged once at startup on purpose.
 pub async fn run(http: Client, cfg: Arc<Config>, blocks: BlockList, wake: Arc<Notify>, token: CancellationToken) {
     let Some(admin_code) = cfg.admin_code.clone() else {
         return;

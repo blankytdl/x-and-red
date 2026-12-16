@@ -69,13 +69,17 @@ See `.env.example` for everything with defaults. The important ones:
 | `POLL_INTERVAL_SECS` | Default 300, or 600 when `FOR_YOU=true` (minimum 60) |
 | `BROWSER_KIND`, `BROWSER_BIN` | `lightpanda` (default) or `chromium` |
 | `GITHUB_TOKEN`, `GITHUB_REPO`, `GITHUB_STATE_BRANCH` | Durable state backup (recommended on Render Free) |
-| `ADMIN_CODE` | Optional secret code for Telegram admin commands and the post block button: `/block`, `/unblock`, `/blocked` |
+| `ADMIN_CODE` | Telegram admin commands and the post block button: leave empty for a random 6-word password on each start (printed in the host log), set a fixed code, or `off` to disable |
 
 ## Blocking X users (admin code)
-`ADMIN_CODE` ships ready-made as `XBLK-EwQrPbXvAWfujMNtAkiZ9hUZ` in `.env.example`, `docs/x.env.example.orig`
-and `x/render.yaml`; change it if this repo is public. The active code is printed to the host log at startup
-(`X admin: ADMIN_CODE=...` in the launcher log and the X engine log). Restart after changing it. The bot then also
-listens for **private messages** to the bot (not channel/group posts: the code would be visible there). Commands:
+Leave `ADMIN_CODE` empty (the default in `.env.example`, `docs/x.env.example.orig` and `x/render.yaml`) and
+the X engine generates a random 6-word password on every start, with the words joined by hyphens. It is
+printed to the host log at startup as `admin_code=<word>-<word>-<word>-<word>-<word>-<word> admin commands
+enabled: ...` (in the X engine log and console; the launcher also announces it). Send that password as CODE,
+for example `/block @user <password>`. Set `ADMIN_CODE` to your own value for a fixed code instead, or set
+`ADMIN_CODE=off` to disable admin commands and the post block button. A restart generates a new random
+password. The bot listens for **private messages** to the bot (not channel/group posts: the code would be
+visible there). Commands:
 
 | Command | Effect |
 |---|---|
@@ -94,8 +98,8 @@ Several users can be given at once: `/block @a,@b CODE` (the code may come befor
 usernames). Usernames are case-insensitive and `@` is optional. A wrong code is rejected and never
 logged or echoed. The block list is stored in
 the same state file and GitHub backup as the seen posts, so it survives restarts. Posts skipped
-because of a block are marked seen; unblocking only forwards posts that appear afterward. Leave
-`ADMIN_CODE` empty to disable the listener and buttons entirely. If you use a Telegram webhook for this bot,
+because of a block are marked seen; unblocking only forwards posts that appear afterward. Set
+`ADMIN_CODE=off` to disable the listener and buttons entirely (empty generates a random password). If you use a Telegram webhook for this bot,
 remove it first (`getUpdates` and webhooks cannot be used together).
 
 ## Deploy on Render (free)

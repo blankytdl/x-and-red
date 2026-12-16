@@ -1,7 +1,85 @@
 use anyhow::{anyhow, bail, Result};
+use rand::seq::SliceRandom;
 use std::{path::PathBuf, time::Duration};
 
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0";
+
+/// 512 common words used to build a random six-word admin code (54 bits of entropy).
+const ADMIN_WORDS: [&str; 512] = [
+    "acorn", "amber", "anchor", "angel", "apple", "apricot", "arrow", "aspen",
+    "atlas", "aurora", "autumn", "badge", "bagel", "bamboo", "banana", "barrel",
+    "basalt", "basket", "beacon", "beetle", "berry", "biscuit", "blossom", "bluejay",
+    "boulder", "breeze", "bridge", "brook", "bubble", "bucket", "buffalo", "butter",
+    "cactus", "camel", "candle", "canyon", "caramel", "carrot", "castle", "cedar",
+    "cello", "cherry", "chess", "chicken", "chimney", "clover", "cobalt", "coconut",
+    "comet", "compass", "copper", "coral", "cosmos", "cotton", "cougar", "crane",
+    "crater", "crayon", "cricket", "crimson", "crystal", "cupcake", "currant", "cypress",
+    "daffodil", "dahlia", "daisy", "dancer", "dandelion", "dawn", "dolphin", "donkey",
+    "dragon", "driftwood", "drum", "dune", "eagle", "earth", "ember", "emerald",
+    "falcon", "feather", "fennel", "fern", "ferry", "fiddle", "finch", "firefly",
+    "fjord", "flannel", "flute", "forest", "fossil", "fountain", "fox", "frost",
+    "galaxy", "garden", "garlic", "gazelle", "gecko", "gemstone", "ginger", "giraffe",
+    "glacier", "glade", "goblet", "goldfinch", "granite", "grape", "grass", "grayling",
+    "harbor", "harvest", "hazel", "heron", "hickory", "honey", "horizon", "hummingbird",
+    "iceberg", "indigo", "iris", "island", "ivory", "jade", "jaguar", "jasmine",
+    "jigsaw", "journey", "juniper", "kayak", "kettle", "kiwi", "koala", "lagoon",
+    "lantern", "lapis", "lark", "lavender", "lemon", "levee", "lilac", "lily",
+    "linen", "lobster", "locket", "lotus", "lumber", "lynx", "magnet", "magnolia",
+    "mango", "maple", "marble", "marigold", "meadow", "melon", "meteor", "mint",
+    "mirror", "mist", "monarch", "moon", "moose", "moss", "mountain", "muffin",
+    "mulberry", "museum", "nectar", "needle", "nickel", "nightingale", "nomad", "noodle",
+    "north", "oasis", "ocean", "olive", "onyx", "opal", "orange", "orbit",
+    "orchid", "otter", "owl", "oyster", "paddle", "palace", "pansy", "papaya",
+    "parrot", "peacock", "peach", "pearl", "pebble", "pecan", "pelican", "penguin",
+    "peony", "pepper", "petal", "phoenix", "piano", "pillow", "pine", "pistachio",
+    "planet", "plum", "pocket", "polar", "pomegranate", "pond", "poppy", "porcupine",
+    "poodle", "poplar", "potato", "prawn", "prism", "pumpkin", "puppet", "quartz",
+    "quail", "quince", "rabbit", "raven", "reed", "ribbon", "river", "robin",
+    "rocket", "rose", "rosemary", "ruby", "rudder", "saddle", "saffron", "sage",
+    "salmon", "sandal", "sapphire", "satin", "scallop", "seagull", "seashell", "sesame",
+    "shadow", "shamrock", "shell", "shore", "silver", "sky", "slate", "sloth",
+    "snail", "snow", "socket", "solar", "sparrow", "spice", "spider", "spruce",
+    "squid", "stable", "star", "starfish", "steam", "stork", "storm", "stream",
+    "sugar", "summer", "summit", "sun", "sunset", "surf", "swallow", "swan",
+    "sweetpea", "sycamore", "table", "tangerine", "teapot", "thistle", "thunder", "tiger",
+    "timber", "toffee", "tomato", "topaz", "torch", "tortoise", "tulip", "tundra",
+    "turtle", "twilight", "umbrella", "valley", "vanilla", "velvet", "violet", "violin",
+    "voyage", "walnut", "walrus", "warbler", "water", "wave", "weasel", "whale",
+    "wheat", "willow", "wind", "window", "winter", "wolf", "wren",
+    "yellow", "zebra", "zephyr", "alder", "almond", "alpine",
+    "amethyst", "antler", "aster", "azalea", "badger", "birch", "bison", "bramble",
+    "buttercup", "canary", "cardinal", "carnation", "chestnut", "cicada", "cinnamon", "clematis",
+    "cobblestone", "condor", "coriander", "crocus", "cumin", "damson", "dingo", "dogwood",
+    "dove", "dragonfly", "duckling", "egret", "eider", "elk", "elm", "emu",
+    "fable", "fawn", "fig", "fir", "flamingo", "flint", "flounder", "foxglove",
+    "frog", "fuchsia", "geranium", "ginkgo", "gopher", "gossamer", "gourd", "granary",
+    "grebe", "greyhound", "grosbeak", "guava", "gull", "haddock", "halibut", "hare",
+    "hawthorn", "hazelnut", "heather", "hedgehog", "hibiscus", "hollyhock", "honeysuckle", "hornet",
+    "hyacinth", "ibex", "ibis", "iguana", "impala", "jackdaw", "jackfruit", "jay",
+    "junco", "kelp", "kestrel", "kingfisher", "kiwifruit", "kitten", "ladybug", "larch",
+    "larkspur", "lemming", "lentil", "lichen", "lime", "linden", "lingonberry", "lizard",
+    "llama", "lobelia", "locust", "loon", "lupine", "lychee", "magpie", "mahogany",
+    "mallard", "mandarin", "mangosteen", "manatee", "mandolin", "marmot", "marzipan", "meadowlark",
+    "medlar", "meerkat", "mimosa", "mineral", "minnow", "mistletoe", "mockingbird", "mole",
+    "mongoose", "monkfish", "morel", "moth", "mullein", "mussel", "myrtle", "narwhal",
+    "nasturtium", "nectarine", "newt", "nuthatch", "nutmeg", "oak", "oat", "oleander",
+    "opossum", "orangutan", "oregano", "oriole", "osprey", "ox", "palm", "pangolin",
+    "panther", "paprika", "parsnip", "partridge", "parsley", "passionflower", "peanut", "pear",
+    "persimmon", "pheasant", "phlox", "pika", "pimpernel", "pineapple", "plantain", "platypus",
+    "plover", "plumeria", "poncho", "porpoise", "primrose", "puffin", "puma",
+    "radish", "ragweed", "raspberry", "rattlesnake", "redwood", "rhododendron", "rhubarb", "rooster",
+    "rosewood", "rutabaga", "rye", "sable", "salamander", "sandpiper", "sassafras", "scallion",
+    "seahorse", "seal", "sequoia", "shallot", "sheep", "sherbet", "skunk",
+    "snapdragon", "sorrel", "spinach", "squash", "squirrel",
+];
+
+fn generate_admin_code() -> String {
+    let mut rng = rand::thread_rng();
+    let mut words = ADMIN_WORDS.to_vec();
+    words.shuffle(&mut rng);
+    words.truncate(6);
+    words.join("-")
+}
 
 /// One followed X account and the Telegram chat it is forwarded to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,7 +161,7 @@ pub struct Config {
     /// Testing only: allow http:// media URLs (MEDIA_ALLOW_HTTP=true).
     pub allow_http_media: bool,
     pub seen_cap: usize,
-    /// Secret code that authorises Telegram admin commands (block/unblock users). Empty = disabled.
+    /// Code that authorises Telegram admin commands (block/unblock users). Empty env = random six-word code.
     pub admin_code: Option<String>,
 }
 
@@ -299,10 +377,12 @@ impl Config {
             allow_http_media: flag(get, "MEDIA_ALLOW_HTTP", false),
             seen_cap,
             admin_code: match get("ADMIN_CODE") {
-                None => None,
+                None => Some(generate_admin_code()),
                 Some(v) => {
                     let code = v.trim();
                     if code.is_empty() {
+                        Some(generate_admin_code())
+                    } else if code.eq_ignore_ascii_case("off") || code.eq_ignore_ascii_case("disabled") {
                         None
                     } else if code.chars().any(|c| c.is_whitespace()) {
                         bail!("ADMIN_CODE must not contain spaces");
@@ -351,20 +431,37 @@ mod tests {
         assert_eq!(c.fx_base, "https://api.fxtwitter.com");
         assert!(c.github.is_none() && c.self_ping.is_none() && !c.allow_http_media);
         assert_eq!(c.max_age.as_secs(), 86400);
-        assert!(c.admin_code.is_none());
+        let code = c.admin_code.expect("default admin code is generated");
+        let parts: Vec<&str> = code.split('-').collect();
+        assert_eq!(parts.len(), 6, "{code}");
+        assert!(parts.iter().all(|w| ADMIN_WORDS.contains(w)), "{code}");
     }
 
     #[test]
-    fn admin_code_is_optional_and_must_have_no_spaces() {
+    fn admin_code_defaults_to_random_six_word_passphrase_and_can_be_disabled() {
         let base = [("TELEGRAM_BOT_TOKEN", "x"), ("DEFAULT_CHAT_ID", "@c"), ("X_ACCOUNTS", "nasa")];
         let with = |extra: &[(&'static str, &'static str)]| {
             let mut v = base.to_vec();
             v.extend_from_slice(extra);
             cfg(&v, true)
         };
-        assert_eq!(with(&[("ADMIN_CODE", "   ")]).unwrap().admin_code, None);
+        for generated in [with(&[]).unwrap().admin_code, with(&[("ADMIN_CODE", "   ")]).unwrap().admin_code] {
+            let code = generated.expect("empty/unset ADMIN_CODE generates a code");
+            let parts: Vec<&str> = code.split('-').collect();
+            assert_eq!(parts.len(), 6, "{code}");
+            assert!(parts.iter().all(|w| ADMIN_WORDS.contains(w)), "{code}");
+        }
+        assert_eq!(with(&[("ADMIN_CODE", "off")]).unwrap().admin_code, None);
+        assert_eq!(with(&[("ADMIN_CODE", "DISABLED")]).unwrap().admin_code, None);
         assert_eq!(with(&[("ADMIN_CODE", "  s3cret-code  ")]).unwrap().admin_code.as_deref(), Some("s3cret-code"));
         assert!(with(&[("ADMIN_CODE", "two words")]).is_err());
+
+        // The word list has 512 unique lowercase words; generated codes are 6 distinct words.
+        let unique: std::collections::HashSet<&str> = ADMIN_WORDS.iter().copied().collect();
+        assert_eq!(unique.len(), ADMIN_WORDS.len());
+        let code = generate_admin_code();
+        let parts: Vec<&str> = code.split('-').collect();
+        assert_eq!(parts.iter().collect::<std::collections::HashSet<_>>().len(), 6, "{code}");
     }
 
     #[test]
