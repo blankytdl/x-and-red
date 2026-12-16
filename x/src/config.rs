@@ -83,6 +83,8 @@ pub struct Config {
     /// Testing only: allow http:// media URLs (MEDIA_ALLOW_HTTP=true).
     pub allow_http_media: bool,
     pub seen_cap: usize,
+    /// Secret code that authorises Telegram admin commands (block/unblock users). Empty = disabled.
+    pub admin_code: Option<String>,
 }
 
 type Get<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -296,6 +298,19 @@ impl Config {
             media_hosts: list(&s(get, "MEDIA_HOSTS", "twimg.com")).into_iter().map(|h| h.to_ascii_lowercase()).collect(),
             allow_http_media: flag(get, "MEDIA_ALLOW_HTTP", false),
             seen_cap,
+            admin_code: match get("ADMIN_CODE") {
+                None => None,
+                Some(v) => {
+                    let code = v.trim();
+                    if code.is_empty() {
+                        None
+                    } else if code.chars().any(|c| c.is_whitespace()) {
+                        bail!("ADMIN_CODE must not contain spaces");
+                    } else {
+                        Some(code.to_string())
+                    }
+                }
+            },
         })
     }
 }
@@ -336,6 +351,20 @@ mod tests {
         assert_eq!(c.fx_base, "https://api.fxtwitter.com");
         assert!(c.github.is_none() && c.self_ping.is_none() && !c.allow_http_media);
         assert_eq!(c.max_age.as_secs(), 86400);
+        assert!(c.admin_code.is_none());
+    }
+
+    #[test]
+    fn admin_code_is_optional_and_must_have_no_spaces() {
+        let base = [("TELEGRAM_BOT_TOKEN", "x"), ("DEFAULT_CHAT_ID", "@c"), ("X_ACCOUNTS", "nasa")];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut v = base.to_vec();
+            v.extend_from_slice(extra);
+            cfg(&v, true)
+        };
+        assert_eq!(with(&[("ADMIN_CODE", "   ")]).unwrap().admin_code, None);
+        assert_eq!(with(&[("ADMIN_CODE", "  s3cret-code  ")]).unwrap().admin_code.as_deref(), Some("s3cret-code"));
+        assert!(with(&[("ADMIN_CODE", "two words")]).is_err());
     }
 
     #[test]

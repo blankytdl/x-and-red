@@ -37,7 +37,7 @@ USER_STOP = threading.Event()
 OUT_LOCK = threading.Lock()
 
 TRUE = ("1", "true", "yes", "on")
-SECRET_KEYS = ("TELEGRAM_BOT_TOKEN", "X_AUTH_TOKEN", "X_CT0", "REDDIT_SESSION_COOKIE", "GITHUB_TOKEN")
+SECRET_KEYS = ("TELEGRAM_BOT_TOKEN", "X_AUTH_TOKEN", "X_CT0", "REDDIT_SESSION_COOKIE", "GITHUB_TOKEN", "ADMIN_CODE")
 BOT_URL_RE = re.compile(r"bot\d{5,}:[A-Za-z0-9_-]{20,}")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 PLACEHOLDER_RE = re.compile(r"(\.\.\.|your_|<|example|changeme|^123456:)", re.I)
@@ -260,7 +260,7 @@ def make_plan():
                                "Upload it, or set REDDIT_ENABLED=false.")
         else:
             e = dict(reddit_env)
-            e.pop("X_AUTH_TOKEN", None), e.pop("X_CT0", None), e.pop("GITHUB_TOKEN", None)
+            e.pop("X_AUTH_TOKEN", None), e.pop("X_CT0", None), e.pop("GITHUB_TOKEN", None), e.pop("ADMIN_CODE", None)
             e.setdefault("STATE_PATH", str(data_dir / "seen_posts.json"))
             e.setdefault("LOG_PATH", str(log_dir / "bot.log"))
             e.setdefault("TEMP_DIR", str(temp_root / "reddit"))

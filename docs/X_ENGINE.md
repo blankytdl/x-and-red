@@ -69,6 +69,32 @@ See `.env.example` for everything with defaults. The important ones:
 | `POLL_INTERVAL_SECS` | Default 300, or 600 when `FOR_YOU=true` (minimum 60) |
 | `BROWSER_KIND`, `BROWSER_BIN` | `lightpanda` (default) or `chromium` |
 | `GITHUB_TOKEN`, `GITHUB_REPO`, `GITHUB_STATE_BRANCH` | Durable state backup (recommended on Render Free) |
+| `ADMIN_CODE` | Optional secret code for Telegram admin commands and the post block button: `/block`, `/unblock`, `/blocked` |
+
+## Blocking X users (admin code)
+Set `ADMIN_CODE` to a secret value and restart. The bot then also listens for **private messages**
+to the bot (not channel/group posts: the code would be visible there). Commands:
+
+| Command | Effect |
+|---|---|
+| `/block @user CODE` | Stop forwarding that X user's posts, reposts and For-you entries |
+| `/unblock @user CODE` | Forward that user again (old skipped posts are not replayed) |
+| `/blocked CODE` | List blocked X users |
+| `/help` | Show the command list |
+
+Forwarded X posts also get an inline `🚫 Block @handle` button under them when `ADMIN_CODE` is set.
+Pressing it blocks that post's author. In a private chat with the bot the owner may press it; in
+groups and channels only chat admins/creator may (checked with `getChatMember`), and everyone else
+gets an alert. The button changes to `✅ Blocked @handle` after blocking. Telegram albums cannot
+carry inline keyboards, so an album gets the button in a small follow-up message right below it.
+
+Several users can be given at once: `/block @a,@b CODE` (the code may come before or after the
+usernames). Usernames are case-insensitive and `@` is optional. A wrong code is rejected and never
+logged or echoed. The block list is stored in
+the same state file and GitHub backup as the seen posts, so it survives restarts. Posts skipped
+because of a block are marked seen; unblocking only forwards posts that appear afterward. Leave
+`ADMIN_CODE` empty to disable the listener and buttons entirely. If you use a Telegram webhook for this bot,
+remove it first (`getUpdates` and webhooks cannot be used together).
 
 ## Deploy on Render (free)
 1. Put this folder in a GitHub repo (it contains `Dockerfile` and `render.yaml`).

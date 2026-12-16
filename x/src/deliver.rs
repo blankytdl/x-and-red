@@ -9,6 +9,7 @@ use crate::{
 };
 use anyhow::Result;
 use reqwest::Client;
+use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     path::Path,
@@ -225,23 +226,46 @@ impl Deliverer {
         }
     }
 
-    async fn msg(&self, chat: &str, text: &str) -> Result<()> {
+    async fn msg_markup(&self, chat: &str, text: &str, markup: Option<&Value>) -> Result<()> {
         self.pace_n(chat, 1).await;
-        self.tg.send_message(chat, text).await?;
+        self.tg.send_message_markup(chat, text, markup.cloned()).await?;
         Ok(())
     }
 
-    async fn file(&self, chat: &str, kind: FileKind, path: &Path, cap: &str) -> Result<(), TgError> {
+    async fn msg(&self, chat: &str, text: &str) -> Result<()> {
+        self.msg_markup(chat, text, None).await
+    }
+
+    async fn file_markup(&self, chat: &str, kind: FileKind, path: &Path, cap: &str, markup: Option<&Value>) -> Result<(), TgError> {
         self.pace_n(chat, 1).await;
-        self.tg.send_file(chat, kind, path, cap, false).await
+        self.tg.send_file_markup(chat, kind, path, cap, false, markup.cloned()).await
+    }
+
+    /// Inline "Block @user" button under a forwarded post (only when admin commands are enabled).
+    fn block_markup(&self, handle: &str) -> Option<Value> {
+        self.cfg.admin_code.as_ref()?;
+        let h = handle.trim().trim_start_matches('@');
+        if h.is_empty() || h.len() > 15 || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        let h = h.to_ascii_lowercase();
+        Some(json!({
+            "inline_keyboard": [[{
+                "text": format!("🚫 Block @{h}"),
+                "callback_data": format!("blk:{h}")
+            }]]
+        }))
     }
 
     /// Sends one post. An `Err` means nothing (or nothing important) was sent, so it is safe to retry.
     pub async fn deliver(&self, chat: &str, p: &Post) -> Result<()> {
+        let markup = self.block_markup(&p.handle);
         if !p.has_media() {
             let msgs = render_text(p);
+            let last = msgs.len().saturating_sub(1);
             for (i, m) in msgs.iter().enumerate() {
-                match self.msg(chat, m).await {
+                let r = if i == last { self.msg_markup(chat, m, markup.as_ref()).await } else { self.msg(chat, m).await };
+                match r {
                     Ok(()) => {}
                     Err(e) if i == 0 => return Err(e),
                     Err(e) => {
@@ -255,9 +279,9 @@ impl Deliverer {
 
         let (cap, follow) = if self.cfg.captions { render_media(p) } else { (String::new(), vec![]) };
         if p.photos.is_empty() {
-            self.video(chat, p, &cap).await?;
+            self.video(chat, p, &cap, markup.as_ref()).await?;
         } else {
-            self.photos(chat, p, &cap).await?;
+            self.photos(chat, p, &cap, markup.as_ref()).await?;
         }
         for t in follow {
             // The media is out already: a failure here must never trigger a re-send.
@@ -269,7 +293,7 @@ impl Deliverer {
         Ok(())
     }
 
-    async fn photos(&self, chat: &str, p: &Post, cap: &str) -> Result<()> {
+    async fn photos(&self, chat: &str, p: &Post, cap: &str, markup: Option<&Value>) -> Result<()> {
         let mut files: Vec<(md::TempFile, u64)> = Vec::new();
         for raw in p.photos.iter().take(10) {
             let url = photo_url(raw);
@@ -286,33 +310,43 @@ impl Deliverer {
             }
         }
         match files.len() {
-            0 => self.link(chat, p, cap).await, // link preview still shows the images
-            1 => self.upload_photo(chat, files[0].0.path(), files[0].1, cap).await,
-            _ => self.album(chat, &files, cap).await,
+            0 => self.link(chat, p, cap, markup).await, // link preview still shows the images
+            1 => self.upload_photo(chat, files[0].0.path(), files[0].1, cap, markup).await,
+            _ => self.album(chat, &files, cap, markup).await,
         }
     }
 
-    async fn upload_photo(&self, chat: &str, path: &Path, size: u64, cap: &str) -> Result<()> {
+    async fn upload_photo(&self, chat: &str, path: &Path, size: u64, cap: &str, markup: Option<&Value>) -> Result<()> {
         if size <= self.cfg.max_photo_bytes {
-            match self.file(chat, FileKind::Photo, path, cap).await {
+            match self.file_markup(chat, FileKind::Photo, path, cap, markup).await {
                 Ok(()) => return Ok(()),
                 Err(e) if !retry_as_document(&e, FileKind::Photo) => return Err(e.into()),
                 Err(e) => warn!("telegram rejected photo ({}); sending as document", e.desc),
             }
         }
-        self.file(chat, FileKind::Document, path, cap).await?; // too big / odd dimensions: last resort
+        self.file_markup(chat, FileKind::Document, path, cap, markup).await?; // too big / odd dimensions: last resort
         Ok(())
     }
 
-    async fn album(&self, chat: &str, files: &[(md::TempFile, u64)], cap: &str) -> Result<()> {
+    async fn album(&self, chat: &str, files: &[(md::TempFile, u64)], cap: &str, markup: Option<&Value>) -> Result<()> {
         let paths: Vec<&Path> = files.iter().map(|(t, _)| t.path()).collect();
         self.pace_n(chat, paths.len() as u32).await;
         match self.tg.send_media_group(chat, &paths, cap, false).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                // Telegram albums have no inline keyboard: put the block button in a compact message below.
+                if let Some(m) = markup {
+                    let handle = m["inline_keyboard"][0][0]["callback_data"].as_str().unwrap_or("").trim_start_matches("blk:");
+                    if let Err(e) = self.msg_markup(chat, &format!("Block posts from @{}?", esc(handle)), Some(m)).await {
+                        warn!("album block button failed after the album was sent: {e:#}");
+                    }
+                }
+                Ok(())
+            }
             Err(e) if retry_as_document(&e, FileKind::Photo) => {
                 warn!("telegram rejected album ({}); sending images one by one", e.desc);
                 for (i, (t, s)) in files.iter().enumerate() {
-                    self.upload_photo(chat, t.path(), *s, if i == 0 { cap } else { "" }).await?;
+                    let last = i + 1 == files.len();
+                    self.upload_photo(chat, t.path(), *s, if i == 0 { cap } else { "" }, if last { markup } else { None }).await?;
                 }
                 Ok(())
             }
@@ -320,35 +354,35 @@ impl Deliverer {
         }
     }
 
-    async fn video(&self, chat: &str, p: &Post, cap: &str) -> Result<()> {
+    async fn video(&self, chat: &str, p: &Post, cap: &str, markup: Option<&Value>) -> Result<()> {
         let v = &p.videos[0];
         if !media_url_allowed(&self.cfg, &v.url) {
             warn!(post = %p.id, "video host not allowed; sending a link instead");
-            return self.link(chat, p, cap).await;
+            return self.link(chat, p, cap, markup).await;
         }
         let kind = if v.gif { FileKind::Animation } else { FileKind::Video };
         match md::download(&self.media_http, &v.url, self.cfg.max_upload_bytes, "mp4").await {
-            Ok(tf) => match self.file(chat, kind, tf.path(), cap).await {
+            Ok(tf) => match self.file_markup(chat, kind, tf.path(), cap, markup).await {
                 Ok(()) => Ok(()),
                 Err(e) if retry_as_document(&e, kind) => {
                     warn!("telegram rejected video ({}); sending as document", e.desc);
-                    self.file(chat, FileKind::Document, tf.path(), cap).await?;
+                    self.file_markup(chat, FileKind::Document, tf.path(), cap, markup).await?;
                     Ok(())
                 }
                 Err(e) => Err(e.into()),
             },
             Err(e) if md::is_too_large(&e) => {
                 warn!(post = %p.id, "video over the upload limit; sending a link instead");
-                self.link(chat, p, cap).await
+                self.link(chat, p, cap, markup).await
             }
             Err(e) => Err(e), // temporary: the scheduler retries, then skips after 3 cycles
         }
     }
 
     /// Link message (Telegram shows a preview with the media).
-    async fn link(&self, chat: &str, p: &Post, cap: &str) -> Result<()> {
+    async fn link(&self, chat: &str, p: &Post, cap: &str, markup: Option<&Value>) -> Result<()> {
         let text = if cap.trim().is_empty() { p.url() } else { cap.to_string() };
-        self.msg(chat, &text).await
+        self.msg_markup(chat, &text, markup).await
     }
 }
 

@@ -149,11 +149,71 @@ impl Telegram {
         })
     }
 
-    pub async fn send_message(&self, chat: &str, html: &str) -> Result<(), TgError> {
-        let url = self.url("sendMessage");
+    /// Telegram long polling for incoming updates (admin commands). `offset` confirms older updates.
+    pub async fn get_updates(&self, offset: i64, timeout_secs: u64) -> Result<Vec<Value>, TgError> {
+        let url = self.url("getUpdates");
         let body = json!({
+            "offset": offset,
+            "timeout": timeout_secs,
+            "allowed_updates": ["message", "callback_query"],
+        });
+        let resp = self.client.post(&url).json(&body).timeout(Duration::from_secs(timeout_secs + 15)).send().await;
+        let resp = resp.map_err(|e| TgError { code: 0, desc: e.without_url().to_string(), retry_after: None })?;
+        let status = resp.status().as_u16();
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        if v["ok"].as_bool() == Some(true) {
+            return Ok(v["result"].as_array().cloned().unwrap_or_default());
+        }
+        Err(TgError {
+            code: v["error_code"].as_u64().map(|c| c as u16).unwrap_or(status),
+            desc: v["description"].as_str().unwrap_or("unknown error").to_string(),
+            retry_after: v["parameters"]["retry_after"].as_u64(),
+        })
+    }
+
+    /// Checks whether a user is a member/admin of a chat.
+    pub async fn get_chat_member_status(&self, chat_id: &str, user_id: i64) -> Result<String, TgError> {
+        let url = self.url("getChatMember");
+        let body = json!({ "chat_id": chat_id, "user_id": user_id });
+        let resp = self.client.post(&url).json(&body).timeout(Duration::from_secs(30)).send().await;
+        let resp = resp.map_err(|e| TgError { code: 0, desc: e.without_url().to_string(), retry_after: None })?;
+        let status = resp.status().as_u16();
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        if v["ok"].as_bool() == Some(true) {
+            return Ok(v["result"]["status"].as_str().unwrap_or("").to_string());
+        }
+        Err(TgError {
+            code: v["error_code"].as_u64().map(|c| c as u16).unwrap_or(status),
+            desc: v["description"].as_str().unwrap_or("unknown error").to_string(),
+            retry_after: None,
+        })
+    }
+
+    /// Acknowledges an inline-button press. Telegram requires this or the button keeps spinning.
+    pub async fn answer_callback_query(&self, callback_query_id: &str, text: &str, show_alert: bool) -> Result<(), TgError> {
+        let url = self.url("answerCallbackQuery");
+        let body = json!({ "callback_query_id": callback_query_id, "text": text, "show_alert": show_alert });
+        Self::parse(self.client.post(&url).json(&body).timeout(Duration::from_secs(30)).send().await).await
+    }
+
+    pub async fn edit_message_reply_markup(&self, chat_id: &str, message_id: i64, reply_markup: Value) -> Result<(), TgError> {
+        let url = self.url("editMessageReplyMarkup");
+        let body = json!({ "chat_id": chat_id, "message_id": message_id, "reply_markup": reply_markup });
+        Self::parse(self.client.post(&url).json(&body).timeout(Duration::from_secs(30)).send().await).await
+    }
+
+    pub async fn send_message(&self, chat: &str, html: &str) -> Result<(), TgError> {
+        self.send_message_markup(chat, html, None).await
+    }
+
+    pub async fn send_message_markup(&self, chat: &str, html: &str, reply_markup: Option<Value>) -> Result<(), TgError> {
+        let url = self.url("sendMessage");
+        let mut body = json!({
             "chat_id": chat, "text": html, "parse_mode": "HTML", "disable_web_page_preview": false
         });
+        if let Some(m) = reply_markup {
+            body["reply_markup"] = m;
+        }
         let (url, body) = (&url, &body);
         self.retry(move || async move {
             Self::parse(self.client.post(url).json(body).timeout(Duration::from_secs(30)).send().await).await
@@ -161,12 +221,15 @@ impl Telegram {
         .await
     }
 
-    async fn upload_once(&self, url: &str, chat: &str, kind: FileKind, path: &Path, caption: &str, spoiler: bool) -> Result<(), TgError> {
+    async fn upload_once(&self, url: &str, chat: &str, kind: FileKind, path: &Path, caption: &str, spoiler: bool, reply_markup: Option<Value>) -> Result<(), TgError> {
         let part = file_part(path).await?;
         let mut form = Form::new()
             .text("chat_id", chat.to_string())
             .text("caption", caption.to_string())
             .text("parse_mode", "HTML");
+        if let Some(m) = reply_markup {
+            form = form.text("reply_markup", m.to_string());
+        }
         if kind == FileKind::Video {
             form = form.text("supports_streaming", "true");
         }
@@ -177,10 +240,10 @@ impl Telegram {
         Self::parse(self.client.post(url).multipart(form).timeout(Duration::from_secs(600)).send().await).await
     }
 
-    pub async fn send_file(&self, chat: &str, kind: FileKind, path: &Path, caption: &str, spoiler: bool) -> Result<(), TgError> {
+    pub async fn send_file_markup(&self, chat: &str, kind: FileKind, path: &Path, caption: &str, spoiler: bool, reply_markup: Option<Value>) -> Result<(), TgError> {
         let url = self.url(kind.method());
         let url = &url;
-        self.retry(move || self.upload_once(url, chat, kind, path, caption, spoiler)).await
+        self.retry(move || self.upload_once(url, chat, kind, path, caption, spoiler, reply_markup.clone())).await
     }
 
     async fn group_once(&self, url: &str, chat: &str, files: &[&Path], caption: &str, spoiler: bool) -> Result<(), TgError> {

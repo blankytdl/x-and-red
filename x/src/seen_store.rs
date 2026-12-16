@@ -9,6 +9,10 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, RwLock,
+    },
     time::Duration,
 };
 use tokio::time::sleep;
@@ -20,6 +24,7 @@ const FILE_PATH: &str = "seen_posts.json";
 struct StateRef<'a> {
     ids: &'a VecDeque<String>,
     subs: Vec<&'a str>,
+    blocked: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -28,6 +33,69 @@ struct State {
     ids: Vec<String>,
     #[serde(default)]
     subs: Vec<String>,
+    #[serde(default)]
+    blocked: Vec<String>,
+}
+
+/// Blocked X usernames, shared between the scheduler (which checks it) and the admin command
+/// listener (which edits it). Persisted in the same state file/GitHub backup as the seen posts.
+#[derive(Clone, Default)]
+pub struct BlockList {
+    handles: Arc<RwLock<HashSet<String>>>,
+    rev: Arc<AtomicU64>,
+}
+
+impl BlockList {
+    fn key(handle: &str) -> String {
+        handle.trim().trim_start_matches('@').to_ascii_lowercase()
+    }
+
+    pub fn is_blocked(&self, handle: &str) -> bool {
+        let k = Self::key(handle);
+        !k.is_empty() && self.handles.read().unwrap_or_else(|e| e.into_inner()).contains(&k)
+    }
+
+    /// Returns true if the handle was not blocked before.
+    pub fn block(&self, handle: &str) -> bool {
+        let k = Self::key(handle);
+        if k.is_empty() {
+            return false;
+        }
+        let added = self.handles.write().unwrap_or_else(|e| e.into_inner()).insert(k);
+        if added {
+            self.rev.fetch_add(1, Ordering::SeqCst);
+        }
+        added
+    }
+
+    /// Returns true if the handle was blocked before.
+    pub fn unblock(&self, handle: &str) -> bool {
+        let removed = self.handles.write().unwrap_or_else(|e| e.into_inner()).remove(&Self::key(handle));
+        if removed {
+            self.rev.fetch_add(1, Ordering::SeqCst);
+        }
+        removed
+    }
+
+    pub fn list(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.handles.read().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn restore(&self, items: Vec<String>) {
+        let mut g = self.handles.write().unwrap_or_else(|e| e.into_inner());
+        for h in items {
+            let k = Self::key(&h);
+            if !k.is_empty() {
+                g.insert(k);
+            }
+        }
+    }
+
+    fn rev(&self) -> u64 {
+        self.rev.load(Ordering::SeqCst)
+    }
 }
 
 enum PutErr {
@@ -210,6 +278,9 @@ pub struct SeenStore {
     order: VecDeque<String>,
     set: HashSet<String>,
     subs: HashSet<String>,
+    blocked: BlockList,
+    /// Block-list revision last written/pushed; a newer revision makes the store dirty too.
+    flushed_blocked_rev: u64,
     dirty: bool,
     path: PathBuf,
     cap: usize,
@@ -220,7 +291,40 @@ pub struct SeenStore {
 
 impl SeenStore {
     pub fn new(path: PathBuf, cap: usize) -> Self {
-        Self { order: VecDeque::new(), set: HashSet::new(), subs: HashSet::new(), dirty: false, path, cap, gh: None, sha: None, last_flush: None }
+        Self {
+            order: VecDeque::new(),
+            set: HashSet::new(),
+            subs: HashSet::new(),
+            blocked: BlockList::default(),
+            flushed_blocked_rev: 0,
+            dirty: false,
+            path,
+            cap,
+            gh: None,
+            sha: None,
+            last_flush: None,
+        }
+    }
+
+    /// Shared handle for the admin listener. Changes mark the store dirty so the next flush persists them.
+    pub fn blocks(&self) -> BlockList {
+        self.blocked.clone()
+    }
+
+    pub fn is_blocked(&self, handle: &str) -> bool {
+        self.blocked.is_blocked(handle)
+    }
+
+    pub fn block(&self, handle: &str) -> bool {
+        self.blocked.block(handle)
+    }
+
+    pub fn unblock(&self, handle: &str) -> bool {
+        self.blocked.unblock(handle)
+    }
+
+    pub fn blocked_list(&self) -> Vec<String> {
+        self.blocked.list()
     }
 
     /// Restores state. With GitHub configured, a *failed* restore is fatal so a
@@ -258,6 +362,8 @@ impl SeenStore {
             self.insert_inner(id);
         }
         self.subs.extend(s.subs);
+        self.blocked.restore(s.blocked);
+        self.flushed_blocked_rev = self.blocked.rev();
     }
 
     pub async fn load_local(&mut self) -> bool {
@@ -266,7 +372,7 @@ impl SeenStore {
                 Ok(s) => {
                     self.apply(s);
                     info!(ids = self.order.len(), "state loaded from local file");
-                    !self.order.is_empty()
+                    !self.order.is_empty() || !self.blocked.list().is_empty()
                 }
                 Err(e) => {
                     warn!("local state file unreadable: {e}");
@@ -320,7 +426,11 @@ impl SeenStore {
     fn snapshot(&self) -> Result<Vec<u8>> {
         let mut subs: Vec<&str> = self.subs.iter().map(String::as_str).collect();
         subs.sort_unstable();
-        Ok(serde_json::to_vec(&StateRef { ids: &self.order, subs })?)
+        Ok(serde_json::to_vec(&StateRef { ids: &self.order, subs, blocked: self.blocked.list() })?)
+    }
+
+    fn has_pending_changes(&self) -> bool {
+        self.dirty || self.blocked.rev() != self.flushed_blocked_rev
     }
 
     async fn write_local(&self) {
@@ -330,7 +440,7 @@ impl SeenStore {
 
     /// Flush only if dirty AND the last flush is older than `min` (limits GitHub API traffic).
     pub async fn flush_if_due(&mut self, min: Duration) {
-        if !self.dirty {
+        if !self.has_pending_changes() {
             return;
         }
         if let Some(t) = self.last_flush {
@@ -344,7 +454,8 @@ impl SeenStore {
     /// Writes local file and pushes to GitHub (if configured). On failure the
     /// store stays dirty and is retried on the next flush.
     pub async fn flush(&mut self) {
-        if !self.dirty {
+        let blocked_rev = self.blocked.rev();
+        if !self.dirty && blocked_rev == self.flushed_blocked_rev {
             return;
         }
         let bytes = match self.snapshot() {
@@ -357,10 +468,14 @@ impl SeenStore {
         write_file(&self.path, &bytes).await;
         self.last_flush = Some(tokio::time::Instant::now());
         match self.gh.as_mut() {
-            None => self.dirty = false,
+            None => {
+                self.dirty = false;
+                self.flushed_blocked_rev = blocked_rev;
+            }
             Some(gh) => match push(gh, &mut self.sha, &bytes).await {
                 Ok(()) => {
                     self.dirty = false;
+                    self.flushed_blocked_rev = blocked_rev;
                     info!(ids = self.order.len(), "state flushed to GitHub");
                 }
                 Err(e) => warn!("GitHub state flush failed (will retry): {e:#}"),
@@ -425,6 +540,47 @@ mod tests {
         assert!(s2.contains("1700000000000000001"));
         assert!(s2.sub_initialized("foo"));
         assert!(!s2.contains("t3_y"));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[tokio::test]
+    async fn block_list_is_case_insensitive_persists_and_marks_store_dirty() {
+        let p = tmp("blocks");
+        let _ = std::fs::remove_file(&p);
+        let mut s = SeenStore::new(p.clone(), 100);
+        assert!(!s.is_blocked("nasa"));
+        assert!(s.block("@NASA"));
+        assert!(!s.block("nasa"), "adding twice reports unchanged");
+        assert!(s.is_blocked("NASA") && s.is_blocked("nasa"));
+        assert!(s.block("@esa"));
+        assert_eq!(s.blocked_list(), vec!["esa", "nasa"]);
+
+        // A block-list change alone must make flush() write the state file.
+        s.flush().await;
+        let raw = tokio::fs::read_to_string(&p).await.unwrap();
+        assert!(raw.contains("\"blocked\":[\"esa\",\"nasa\"]"), "{raw}");
+
+        let mut s2 = SeenStore::new(p.clone(), 100);
+        assert!(s2.load_local().await, "blocked-only state still counts as restored state");
+        assert!(s2.is_blocked("nasa") && s2.is_blocked("@ESA"));
+
+        assert!(s2.unblock("NASA"));
+        assert!(!s2.unblock("nasa"));
+        assert!(!s2.is_blocked("nasa") && s2.is_blocked("esa"));
+        s2.flush().await;
+        let raw = tokio::fs::read_to_string(&p).await.unwrap();
+        assert!(raw.contains("\"blocked\":[\"esa\"]"), "{raw}");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[tokio::test]
+    async fn old_state_without_blocked_still_loads() {
+        let p = tmp("oldstate");
+        tokio::fs::write(&p, r#"{"ids":["111"],"subs":["@chan|nasa"]}"#).await.unwrap();
+        let mut s = SeenStore::new(p.clone(), 100);
+        assert!(s.load_local().await);
+        assert!(s.contains("111") && s.sub_known("@chan", "nasa"));
+        assert!(!s.is_blocked("nasa"));
         let _ = std::fs::remove_file(&p);
     }
 }

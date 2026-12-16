@@ -43,6 +43,10 @@ pub struct Mock {
     pub pages: Mutex<HashMap<String, String>>,
     /// Cookie headers the fake x.com received
     pub cookies: Mutex<Vec<String>>,
+    /// Queued Telegram updates returned by getUpdates (until confirmed with offset).
+    pub tg_updates: Mutex<Vec<Value>>,
+    /// Status returned by getChatMember, keyed "<chat_id>:<user_id>" (default "member").
+    pub tg_member_status: Mutex<HashMap<String, String>>,
 }
 
 impl Mock {
@@ -69,6 +73,32 @@ impl Mock {
     }
     pub fn set_fx(&self, id: &str, status: u16, body: String) {
         self.fx.lock().unwrap().insert(id.to_string(), (status, body));
+    }
+    /// Queues a private-chat text message update for the fake Telegram getUpdates endpoint.
+    pub fn push_update(&self, text: &str, chat_id: i64) {
+        let mut q = self.tg_updates.lock().unwrap();
+        let id = q.iter().filter_map(|u| u["update_id"].as_i64()).max().unwrap_or(0) + 1;
+        q.push(json!({
+            "update_id": id,
+            "message": {"message_id": id, "chat": {"id": chat_id, "type": "private"}, "text": text}
+        }));
+    }
+    /// Queues a press of an inline "Block @user" button as seen in a chat message.
+    pub fn push_callback(&self, data: &str, chat_id: i64, chat_type: &str, user_id: i64, message_id: i64) {
+        let mut q = self.tg_updates.lock().unwrap();
+        let id = q.iter().filter_map(|u| u["update_id"].as_i64()).max().unwrap_or(0) + 1;
+        q.push(json!({
+            "update_id": id,
+            "callback_query": {
+                "id": format!("cq{id}"),
+                "from": {"id": user_id, "is_bot": false, "first_name": "Admin"},
+                "message": {
+                    "message_id": message_id,
+                    "chat": {"id": chat_id, "type": chat_type}
+                },
+                "data": data
+            }
+        }));
     }
     pub fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{}", self.port, path)
@@ -127,6 +157,40 @@ async fn handler(State(m): State<Arc<Mock>>, method: Method, uri: Uri, headers: 
                     let params = if code == 429 { json!({"retry_after": 0}) } else { json!({}) };
                     return json_reply(code, json!({"ok":false,"error_code":code,"description":desc,"parameters":params}));
                 }
+            }
+            if *tgmethod == "getChatMember" {
+                let req: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                let chat = req["chat_id"]
+                    .as_str()
+                    .map(String::from)
+                    .or_else(|| req["chat_id"].as_i64().map(|v| v.to_string()))
+                    .unwrap_or_default();
+                let user = req["user_id"]
+                    .as_i64()
+                    .or_else(|| req["user_id"].as_str().and_then(|s| s.parse().ok()))
+                    .unwrap_or(0);
+                let key = format!("{chat}:{user}");
+                let status = m
+                    .tg_member_status
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| "member".to_string());
+                return json_reply(200, json!({"ok":true,"result":{"status": status}}));
+            }
+            if *tgmethod == "getUpdates" {
+                let req: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                let offset = req["offset"].as_i64().unwrap_or(0);
+                let pending: Vec<Value> = m
+                    .tg_updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|u| u["update_id"].as_i64().unwrap_or(0) >= offset)
+                    .cloned()
+                    .collect();
+                return json_reply(200, json!({"ok":true,"result": pending}));
             }
             json_reply(200, json!({"ok":true,"result":{"username":"testbot"}}))
         }

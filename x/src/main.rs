@@ -1,3 +1,4 @@
+mod admin;
 mod config;
 mod deliver;
 mod health;
@@ -102,6 +103,7 @@ async fn run() -> Result<()> {
     }
 
     let tg = telegram::Telegram::new(http.clone(), cfg.telegram_base.clone(), cfg.telegram_token.clone());
+    let blocks = store.blocks();
     let sched = scheduler::Scheduler::new(
         cfg.clone(),
         http.clone(),
@@ -110,6 +112,11 @@ async fn run() -> Result<()> {
         health,
         token.clone(),
     );
+    if cfg.admin_code.is_some() {
+        tokio::spawn(admin::run(http.clone(), cfg.clone(), blocks, sched.block_notify(), token.clone()));
+    } else {
+        info!("admin commands disabled (set ADMIN_CODE to enable /block, /unblock and /blocked)");
+    }
     sched.run().await;
     token.cancel();
     let _ = timeout(Duration::from_secs(5), hs).await;

@@ -10,7 +10,8 @@ use reqwest::Client;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
-use tokio::time::{sleep, timeout, Instant};
+use tokio::sync::Notify;
+use tokio::time::{sleep, sleep_until, timeout, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -89,13 +90,20 @@ pub struct Scheduler {
     fy_failures: u32,
     fy_last_error: String,
     fy_next_try: Option<Instant>,
+    /// Woken by the admin listener so a block-list change is flushed to disk/GitHub without waiting.
+    block_notify: Arc<Notify>,
 }
 
 impl Scheduler {
     pub fn new(cfg: Arc<Config>, http: Client, store: SeenStore, deliverer: Deliverer, health: Arc<Health>, token: CancellationToken) -> Self {
         let sources = Sources::new(http.clone(), cfg.rss_sources.clone());
         let browser = cfg.for_you.as_ref().map(|f| Browser::new(f.browser.clone()));
-        Self { cfg, http, sources, browser, store, deliverer, health, token, fail_counts: HashMap::new(), cycles: 0, penalty: Duration::ZERO, next_account: 0, fy_backoff: Duration::ZERO, fy_failures: 0, fy_last_error: String::new(), fy_next_try: None }
+        Self { cfg, http, sources, browser, store, deliverer, health, token, fail_counts: HashMap::new(), cycles: 0, penalty: Duration::ZERO, next_account: 0, fy_backoff: Duration::ZERO, fy_failures: 0, fy_last_error: String::new(), fy_next_try: None, block_notify: Arc::new(Notify::new()) }
+    }
+
+    /// Handle the admin listener uses to request an early state flush after changing the block list.
+    pub fn block_notify(&self) -> Arc<Notify> {
+        self.block_notify.clone()
     }
 
     pub async fn run(mut self) {
@@ -125,9 +133,22 @@ impl Scheduler {
             let wait = self.cfg.interval.saturating_sub(started.elapsed()).max(Duration::from_secs(30)) + self.penalty;
             self.health.beat(wait.as_secs());
             info!(next_in_secs = wait.as_secs(), "cycle finished");
-            tokio::select! {
-                _ = self.token.cancelled() => break,
-                _ = sleep(wait) => {}
+            let wait_token = self.token.clone();
+            let wait_notify = self.block_notify.clone();
+            let deadline = sleep_until(Instant::now() + wait);
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    _ = wait_token.cancelled() => break,
+                    _ = &mut deadline => break,
+                    _ = wait_notify.notified() => {
+                        // A block/unblock command arrived: persist it now instead of waiting for the next cycle.
+                        self.store.flush().await;
+                    }
+                }
+            }
+            if wait_token.is_cancelled() {
+                break;
             }
         }
         info!("shutting down: flushing state");
@@ -328,6 +349,12 @@ impl Scheduler {
 
     async fn handle_item(&mut self, chat: &str, it: &FeedItem, for_you: bool) -> Next {
         let cfg = self.cfg.clone();
+        // A blocked X user is never forwarded: their own posts, their reposts and posts of theirs
+        // picked up by the For-you feed. Marking the id seen stops it from being replayed on unblock.
+        if self.store.is_blocked(&it.handle) || it.reposter.as_deref().map(|r| self.store.is_blocked(r)).unwrap_or(false) {
+            self.mark_seen(chat, &it.id);
+            return Next::Continue;
+        }
         let age = id_age_secs(&it.id, now_ms()).unwrap_or(0);
         // `age` is the age of the ORIGINAL post. In an account feed a repost appearing now is new
         // activity even if the original is old, so only the algorithmic For-you feed (full of old
@@ -349,6 +376,12 @@ impl Scheduler {
             }
             Err(e) => return self.failed(chat, &it.id, &e),
         };
+        // The RSS link may name the followed account while FxEmbed reveals the real author
+        // (for example a repost), so check the resolved author too.
+        if self.store.is_blocked(&post.handle) {
+            self.mark_seen(chat, &it.id);
+            return Next::Continue;
+        }
         if (post.reply && !cfg.include_replies) || (cfg.media_only && !post.has_media()) {
             self.mark_seen(chat, &it.id);
             return Next::Continue;
@@ -742,6 +775,94 @@ mod tests {
         let calls = e.m.calls("sendPhoto");
         assert_eq!(calls.len(), 2);
         assert!(calls.iter().any(|c| c.contains("@chan")) && calls.iter().any(|c| c.contains("@other")));
+        let _ = std::fs::remove_file(&e.state);
+    }
+
+    #[tokio::test]
+    async fn blocked_users_are_skipped_and_not_replayed_after_unblock() {
+        let mut e = env("blocked", &[("X_ACCOUNTS", "nasa, esa")]).await;
+        let (old_n, old_e, blocked_feed, blocked_author, allowed) =
+            (snow(5000, 1), snow(5000, 2), snow(300, 3), snow(250, 4), snow(200, 5));
+        // First cycle seeds both followed accounts (nothing sent).
+        e.m.set_feed("feedA/nasa", 200, rss(&[("nasa", &old_n, "old")]));
+        e.m.set_feed("feedA/esa", 200, rss(&[("esa", &old_e, "old")]));
+        e.sched.cycle().await;
+        assert_eq!(e.m.total_tg(), 0);
+        assert!(e.sched.store.sub_known("@chan", "nasa") && e.sched.store.sub_known("@chan", "esa"));
+
+        // Block @ESA from the admin listener's shared handle (case-insensitive).
+        assert!(e.sched.store.block("@ESA"));
+        assert!(e.sched.store.is_blocked("esa"));
+
+        let m = e.m.clone();
+        photo(&m, "a.jpg");
+        m.set_fx(&blocked_feed, 200, FxSpec::new("esa", "from esa").photo("a.jpg").json(m.port));
+        // The RSS link says /nasa/status/... (a followed account reposting) but FxEmbed says the author is esa.
+        m.set_fx(&blocked_author, 200, FxSpec::new("esa", "repost of esa").photo("a.jpg").json(m.port));
+        m.set_fx(&allowed, 200, FxSpec::new("nasa", "allowed post").photo("a.jpg").json(m.port));
+        m.set_feed(
+            "feedA/nasa",
+            200,
+            rss(&[("nasa", &allowed, "t"), ("nasa", &blocked_author, "t"), ("nasa", &old_n, "o")]),
+        );
+        m.set_feed("feedA/esa", 200, rss(&[("esa", &blocked_feed, "t"), ("esa", &old_e, "o")]));
+        e.sched.cycle().await;
+
+        let photos = m.calls("sendPhoto");
+        assert_eq!(photos.len(), 1, "only the non-blocked author is forwarded: {photos:?}");
+        assert!(photos[0].contains("allowed post"));
+        for id in [&blocked_feed, &blocked_author, &allowed] {
+            assert!(e.sched.store.contains(&seen_key("@chan", id)), "id {id} is remembered as seen");
+        }
+
+        // Unblocking must not replay posts that were skipped while blocked.
+        m.clear_tg();
+        assert!(e.sched.store.unblock("ESA"));
+        e.sched.cycle().await;
+        assert_eq!(m.total_tg(), 0, "blocked posts stay remembered after unblock");
+
+        // New posts from the unblocked user go out again.
+        let after = snow(100, 6);
+        m.set_fx(&after, 200, FxSpec::new("esa", "after unblock").photo("a.jpg").json(m.port));
+        m.set_feed("feedA/esa", 200, rss(&[("esa", &after, "t"), ("esa", &blocked_feed, "t"), ("esa", &old_e, "o")]));
+        e.sched.cycle().await;
+        let photos = m.calls("sendPhoto");
+        assert_eq!(photos.len(), 1);
+        assert!(photos[0].contains("after unblock"));
+        let _ = std::fs::remove_file(&e.state);
+    }
+
+    #[tokio::test]
+    async fn block_button_is_attached_to_forwarded_posts() {
+        let mut e = env("blockbtn", &[("ADMIN_CODE", "s3cret-code"), ("MEDIA_ONLY", "false")]).await;
+        let (old, p_photo, p_text, p_album) = (snow(5000, 1), snow(300, 2), snow(200, 3), snow(100, 4));
+        seed(&mut e, "nasa", &old).await;
+        let m = e.m.clone();
+        for n in ["a.jpg", "b.jpg", "c.jpg"] {
+            photo(&m, n);
+        }
+        m.set_fx(&p_photo, 200, FxSpec::new("nasa", "single photo").photo("a.jpg").json(m.port));
+        m.set_fx(&p_text, 200, FxSpec::new("nasa", "text post").json(m.port));
+        m.set_fx(&p_album, 200, FxSpec::new("nasa", "album post").photo("a.jpg").photo("b.jpg").photo("c.jpg").json(m.port));
+        m.set_feed(
+            "feedA/nasa",
+            200,
+            rss(&[("nasa", &p_album, "t"), ("nasa", &p_text, "t"), ("nasa", &p_photo, "t"), ("nasa", &old, "o")]),
+        );
+        e.sched.cycle().await;
+
+        let photos = m.calls("sendPhoto");
+        assert_eq!(photos.len(), 1);
+        assert!(photos[0].contains("inline_keyboard") && photos[0].contains("blk:nasa") && photos[0].contains("Block @nasa"), "{}", photos[0]);
+
+        let msgs = m.calls("sendMessage");
+        assert_eq!(msgs.len(), 2, "text post + album block button: {msgs:?}");
+        assert!(msgs.iter().any(|b| b.contains("text post") && b.contains("inline_keyboard") && b.contains("blk:nasa")));
+        assert!(msgs.iter().any(|b| b.contains("Block posts from @nasa?") && b.contains("inline_keyboard") && b.contains("blk:nasa")));
+
+        let album = m.calls("sendMediaGroup");
+        assert_eq!(album.len(), 1);
+        assert!(!album[0].contains("inline_keyboard"), "albums cannot carry an inline keyboard; a button message follows instead");
         let _ = std::fs::remove_file(&e.state);
     }
 
