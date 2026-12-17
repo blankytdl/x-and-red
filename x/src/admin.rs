@@ -10,11 +10,12 @@
 //! are ignored on purpose: an admin code posted there would be visible to everyone.
 //! The bot's own block list is always updated. When `X_AUTH_TOKEN` and `X_CT0` are configured,
 //! the same block/unblock is also applied to the real X account, and any failure is reported.
+//! The inline "Like @user" button under forwarded posts likes that post on the real X account.
 use crate::{
     config::{norm_handle, Config},
     seen_store::BlockList,
     telegram::Telegram,
-    x_block::XBlocks,
+    x_api::XAccount,
 };
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -48,6 +49,12 @@ enum XResult {
     /// No X login cookies configured: the bot's own block list is all there is.
     Skipped,
     Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CallbackAction {
+    Block(String),
+    Like { id: String, handle: String },
 }
 
 enum Parsed {
@@ -163,7 +170,7 @@ fn list_reply(blocks: &BlockList) -> String {
 
 /// Updates the bot's block list first (so forwarding stops immediately even if X is slow or down)
 /// and then asks X to block/unblock the same handle on the configured account.
-async fn apply(blocks: &BlockList, x: Option<&XBlocks>, handle: &str, block: bool) -> (bool, XResult) {
+async fn apply(blocks: &BlockList, x: Option<&XAccount>, handle: &str, block: bool) -> (bool, XResult) {
     let changed = if block { blocks.block(handle) } else { blocks.unblock(handle) };
     let action = if block { "block" } else { "unblock" };
     let xr = match x {
@@ -281,7 +288,7 @@ pub fn execute(text: &str, admin_code: &str, blocks: &BlockList) -> Outcome {
 
 /// Executes one admin command, updating both the bot's block list and the real X account (when
 /// login cookies are configured). `Changed` is based on the bot's block list only.
-async fn execute_async(text: &str, admin_code: &str, blocks: &BlockList, x: Option<&XBlocks>) -> Outcome {
+async fn execute_async(text: &str, admin_code: &str, blocks: &BlockList, x: Option<&XAccount>) -> Outcome {
     match parse(text, admin_code) {
         Parsed::Ignore => Outcome::Ignore,
         Parsed::Reply(m) => Outcome::Reply(m),
@@ -319,12 +326,57 @@ async fn execute_async(text: &str, admin_code: &str, blocks: &BlockList, x: Opti
     }
 }
 
-fn parse_block_callback(data: &str) -> Option<String> {
-    let raw = data.strip_prefix("blk:")?.trim();
-    if raw.contains('@') || raw.is_empty() {
+fn parse_callback(data: &str) -> Option<CallbackAction> {
+    if let Some(raw) = data.strip_prefix("blk:") {
+        let raw = raw.trim();
+        if raw.contains('@') || raw.is_empty() {
+            return None;
+        }
+        return norm_handle(raw).ok().map(|h| CallbackAction::Block(h.to_ascii_lowercase()));
+    }
+    let (id, raw_handle) = data.strip_prefix("lik:")?.split_once(':')?;
+    let raw_handle = raw_handle.trim();
+    if !is_status_id(id) || raw_handle.contains('@') || raw_handle.is_empty() {
         return None;
     }
-    crate::config::norm_handle(raw).ok().map(|h| h.to_ascii_lowercase())
+    let handle = norm_handle(raw_handle).ok()?.to_ascii_lowercase();
+    Some(CallbackAction::Like { id: id.to_string(), handle })
+}
+
+/// X status ids are numeric snowflakes; the same check runs when the button is built.
+fn is_status_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Updates the text of the pressed button inside the message's current keyboard, keeping the other
+/// buttons (and their confirmed state) intact. Falls back to a one-button keyboard when Telegram
+/// did not include the markup.
+fn confirmed_markup(current: Option<&Value>, pressed_data: &str, new_text: &str) -> Value {
+    if let Some(m) = current {
+        let mut m = m.clone();
+        let mut updated = false;
+        if let Some(rows) = m.get_mut("inline_keyboard").and_then(Value::as_array_mut) {
+            for row in rows {
+                if let Some(buttons) = row.as_array_mut() {
+                    for b in buttons {
+                        if b.get("callback_data").and_then(Value::as_str) == Some(pressed_data) {
+                            b["text"] = json!(new_text);
+                            updated = true;
+                        }
+                    }
+                }
+            }
+        }
+        if updated {
+            return m;
+        }
+    }
+    json!({
+        "inline_keyboard": [[{
+            "text": new_text,
+            "callback_data": pressed_data
+        }]]
+    })
 }
 
 /// Telegram rejects callback-query answers over 200 characters, so keep them short.
@@ -364,14 +416,14 @@ fn callback_reply(handle: &str, added: bool, x: &XResult) -> String {
     clip_chars(&msg, 200)
 }
 
-async fn handle_callback(cq: &Value, tg: &Telegram, blocks: &BlockList, x: Option<&XBlocks>, wake: &Notify) {
+async fn handle_callback(cq: &Value, tg: &Telegram, blocks: &BlockList, x: Option<&XAccount>, wake: &Notify) {
     let Some(cq_id) = cq.get("id").and_then(Value::as_str) else {
         return;
     };
     let Some(data) = cq.get("data").and_then(Value::as_str) else {
         return;
     };
-    let Some(handle) = parse_block_callback(data) else {
+    let Some(action) = parse_callback(data) else {
         let _ = tg.answer_callback_query(cq_id, "Unknown action.", false).await;
         return;
     };
@@ -385,7 +437,7 @@ async fn handle_callback(cq: &Value, tg: &Telegram, blocks: &BlockList, x: Optio
     let message_id = msg.get("message_id").and_then(Value::as_i64).unwrap_or(0);
     let user_id = cq.pointer("/from/id").and_then(Value::as_i64).unwrap_or(0);
 
-    // Private chats with the bot are the owner's; in groups/channels only admins may change the block list.
+    // Private chats with the bot are the owner's; in groups/channels only admins may use the buttons.
     let allowed = if user_id == 0 {
         false
     } else if chat_type == "private" {
@@ -401,30 +453,57 @@ async fn handle_callback(cq: &Value, tg: &Telegram, blocks: &BlockList, x: Optio
     };
     if !allowed {
         let _ = tg
-            .answer_callback_query(cq_id, "Only chat admins can block X users.", true)
+            .answer_callback_query(cq_id, "Only chat admins can use these buttons.", true)
             .await;
         return;
     }
+    let current_markup = msg.get("reply_markup");
 
-    let (added, xr) = apply(blocks, x, &handle, true).await;
-    if added {
-        wake.notify_one();
-        info!(handle = %handle, "block button pressed");
-    }
-    let reply = callback_reply(&handle, added, &xr);
-    if let Err(e) = tg.answer_callback_query(cq_id, &reply, false).await {
-        warn!("callback answer failed: {e}");
-    }
-    if message_id != 0 {
-        // Replace the active button with a confirmation so the message shows the user was blocked.
-        let markup = json!({
-            "inline_keyboard": [[{
-                "text": format!("✅ Blocked @{handle}"),
-                "callback_data": format!("blk:{handle}")
-            }]]
-        });
-        if let Err(e) = tg.edit_message_reply_markup(&chat_id, message_id, markup).await {
-            warn!("could not update block button: {e}");
+    match action {
+        CallbackAction::Block(handle) => {
+            let (added, xr) = apply(blocks, x, &handle, true).await;
+            if added {
+                wake.notify_one();
+                info!(handle = %handle, "block button pressed");
+            }
+            let reply = callback_reply(&handle, added, &xr);
+            if let Err(e) = tg.answer_callback_query(cq_id, &reply, false).await {
+                warn!("callback answer failed: {e}");
+            }
+            if message_id != 0 {
+                // Replace the active button with a confirmation so the message shows the user was blocked.
+                let markup = confirmed_markup(current_markup, data, &format!("✅ Blocked @{handle}"));
+                if let Err(e) = tg.edit_message_reply_markup(&chat_id, message_id, markup).await {
+                    warn!("could not update block button: {e}");
+                }
+            }
+        }
+        CallbackAction::Like { id, handle } => {
+            let mut liked = false;
+            let reply = match x {
+                None => "X account not linked: set X_AUTH_TOKEN and X_CT0 to like posts".to_string(),
+                Some(client) => match client.like(&id).await {
+                    Ok(()) => {
+                        liked = true;
+                        info!(handle = %handle, post = %id, "like button pressed");
+                        format!("Liked @{handle} on X")
+                    }
+                    Err(e) => {
+                        warn!(handle = %handle, post = %id, error = %e, "X like failed");
+                        format!("Could not like @{handle} on X: {e}")
+                    }
+                },
+            };
+            let reply = clip_chars(&reply, 200);
+            if let Err(e) = tg.answer_callback_query(cq_id, &reply, false).await {
+                warn!("callback answer failed: {e}");
+            }
+            if liked && message_id != 0 {
+                let markup = confirmed_markup(current_markup, data, &format!("❤️ Liked @{handle}"));
+                if let Err(e) = tg.edit_message_reply_markup(&chat_id, message_id, markup).await {
+                    warn!("could not update like button: {e}");
+                }
+            }
         }
     }
 }
@@ -434,7 +513,7 @@ async fn handle_update(
     tg: &Telegram,
     admin_code: &str,
     blocks: &BlockList,
-    x: Option<&XBlocks>,
+    x: Option<&XAccount>,
     wake: &Notify,
 ) {
     if let Some(cq) = update.get("callback_query") {
@@ -478,12 +557,12 @@ pub async fn run(http: Client, cfg: Arc<Config>, blocks: BlockList, wake: Arc<No
         return;
     };
     let tg = Telegram::new(http.clone(), cfg.telegram_base.clone(), cfg.telegram_token.clone());
-    let x = cfg.x_block.as_ref().map(|s| XBlocks::new(http.clone(), s));
+    let x = cfg.x_account.as_ref().map(|s| XAccount::new(http.clone(), s));
     info!(admin_code = %admin_code, "admin commands enabled: message the bot privately with /help");
     if x.is_some() {
-        info!("X account blocking enabled: /block, /unblock and the block button also update your X account");
+        info!("X account linked: /block, /unblock, the block button and the Like button update your real X account");
     } else {
-        info!("X account not linked: set X_AUTH_TOKEN and X_CT0 to also block users on your X account");
+        info!("X account not linked: set X_AUTH_TOKEN and X_CT0 to also block users and like posts on your real X account");
     }
     let mut offset: i64 = 0;
     let mut backoff = 5u64;
@@ -758,7 +837,7 @@ mod tests {
 
         // A regular channel member cannot block anyone with the post button.
         m.push_callback("blk:nasa", -100555, "channel", 7, 501);
-        wait_for(|| m.calls("answerCallbackQuery").iter().any(|b| b.contains("Only chat admins can block X users.") && b.contains("\"show_alert\":true"))).await;
+        wait_for(|| m.calls("answerCallbackQuery").iter().any(|b| b.contains("Only chat admins can use these buttons.") && b.contains("\"show_alert\":true"))).await;
         assert!(!blocks.is_blocked("nasa"));
 
         // Promote the presser to admin: the same button now blocks the author (case-insensitive).
@@ -775,6 +854,10 @@ mod tests {
         // In a private chat with the bot the owner may press the button without an extra check.
         m.push_callback("blk:esa", 42, "private", 42, 9);
         wait_for(|| blocks.is_blocked("esa")).await;
+
+        // A Like press without X cookies (e.g. an old message) explains the account is not linked.
+        m.push_callback("lik:123:esa", 42, "private", 42, 12);
+        wait_for(|| m.calls("answerCallbackQuery").iter().any(|b| b.contains("X account not linked"))).await;
 
         // Unknown/malformed callback data changes nothing.
         m.push_callback("blk:@bad", 42, "private", 42, 10);
@@ -832,6 +915,139 @@ mod tests {
             let text = v["text"].as_str().unwrap_or("");
             assert!(text.chars().count() <= 200, "callback answer too long: {} chars", text.chars().count());
         }
+
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        let _ = std::fs::remove_file(&state);
+    }
+
+    #[test]
+    fn callback_parsing_and_markup_updates_are_strict() {
+        assert_eq!(parse_callback("blk:NASA"), Some(CallbackAction::Block("nasa".into())));
+        assert_eq!(
+            parse_callback("lik:1234567890123456789:NASA"),
+            Some(CallbackAction::Like { id: "1234567890123456789".into(), handle: "nasa".into() })
+        );
+        for bad in [
+            "lik:abc:nasa",
+            "lik::nasa",
+            "lik:123:nasa@x",
+            "lik:123:",
+            "lik:123456789012345678901:nasa", // 21 digits: too long
+            "blk:@nasa",
+            "blk:",
+            "other",
+        ] {
+            assert!(parse_callback(bad).is_none(), "{bad} should not parse");
+        }
+
+        let current = json!({
+            "inline_keyboard": [[
+                {"text": "❤️ Like @nasa", "callback_data": "lik:123:nasa"},
+                {"text": "🚫 Block @nasa", "callback_data": "blk:nasa"}
+            ]]
+        });
+        let m = confirmed_markup(Some(&current), "lik:123:nasa", "❤️ Liked @nasa");
+        assert_eq!(m["inline_keyboard"][0][0]["text"].as_str(), Some("❤️ Liked @nasa"));
+        assert_eq!(m["inline_keyboard"][0][1]["text"].as_str(), Some("🚫 Block @nasa"), "other buttons keep their label");
+        assert_eq!(m["inline_keyboard"][0][1]["callback_data"].as_str(), Some("blk:nasa"));
+
+        // Without the current keyboard (or a stale one), fall back to a one-button keyboard.
+        let fallback = confirmed_markup(None, "blk:nasa", "✅ Blocked @nasa");
+        assert_eq!(fallback["inline_keyboard"][0][0]["text"].as_str(), Some("✅ Blocked @nasa"));
+        let fallback = confirmed_markup(Some(&json!({"inline_keyboard": []})), "blk:nasa", "✅ Blocked @nasa");
+        assert_eq!(fallback["inline_keyboard"][0][0]["callback_data"].as_str(), Some("blk:nasa"));
+    }
+
+    #[tokio::test]
+    async fn like_button_likes_on_x_and_reports_failures() {
+        let m = testutil::start().await;
+        let state = tmp("like-x");
+        let cfg = Arc::new(x_test_config(&m, &state, true));
+        let http = Client::builder().user_agent("test").build().unwrap();
+        let blocks = BlockList::default();
+        let wake = Arc::new(Notify::new());
+        let token = CancellationToken::new();
+        let task = tokio::spawn(run(http, cfg, blocks.clone(), wake.clone(), token.clone()));
+
+        // Channel admin presses Like: favorites/create is called with the status id and session auth;
+        // the block button on the same message keeps its label.
+        m.tg_member_status.lock().unwrap().insert("-100555:7".into(), "administrator".into());
+        let keyboard = json!({
+            "inline_keyboard": [[
+                {"text": "❤️ Like @nasa", "callback_data": "lik:1234567890123456789:nasa"},
+                {"text": "🚫 Block @nasa", "callback_data": "blk:nasa"}
+            ]]
+        });
+        m.push_callback_markup("lik:1234567890123456789:nasa", -100555, "channel", 7, 601, Some(keyboard));
+        wait_for(|| m.x_requests().len() == 1).await;
+        {
+            let r = m.x_requests();
+            assert_eq!(r[0].path, "/1.1/favorites/create.json");
+            assert_eq!(r[0].body, "id=1234567890123456789");
+            assert!(r[0].authorization.starts_with("Bearer AAAA"), "web bearer token is used");
+            assert_eq!(r[0].csrf, "csrf-secret");
+            assert_eq!(r[0].cookie, "auth_token=auth-secret; ct0=csrf-secret");
+        }
+        wait_for(|| m.calls("answerCallbackQuery").iter().any(|b| b.contains("Liked @nasa on X"))).await;
+        wait_for(|| {
+            m.calls("editMessageReplyMarkup").iter().any(|b| {
+                b.contains("601") && b.contains("Liked @nasa") && b.contains("Block @nasa") && b.contains("blk:nasa")
+            })
+        })
+        .await;
+        assert!(blocks.list().is_empty(), "liking never changes the bot's block list");
+
+        // X says the post was already liked (code 139): that is success, not an error.
+        m.set_x_response_path(
+            "/1.1/favorites/create.json",
+            403,
+            json!({"errors": [{"code": 139, "message": "You have already favorited this status."}]}),
+        );
+        m.push_callback("lik:555:esa", 42, "private", 42, 602);
+        wait_for(|| m.x_requests().len() == 2).await;
+        wait_for(|| m.calls("answerCallbackQuery").iter().any(|b| b.contains("Liked @esa on X"))).await;
+        assert_eq!(m.x_requests()[1].body, "id=555");
+
+        // Expired login: the answer explains what failed, briefly, and never echoes the cookies.
+        m.set_x_response_path(
+            "/1.1/favorites/create.json",
+            401,
+            json!({"errors": [{"code": 32, "message": "Could not authenticate you."}]}),
+        );
+        m.push_callback("lik:777:nasa", 42, "private", 42, 603);
+        wait_for(|| m.x_requests().len() == 3).await;
+        wait_for(|| {
+            m.calls("answerCallbackQuery")
+                .iter()
+                .any(|b| b.contains("Could not like @nasa on X") && b.contains("401"))
+        })
+        .await;
+
+        // Non-admins in a group cannot like from the owner's account.
+        m.push_callback("lik:777:nasa", -100555, "channel", 8, 604);
+        wait_for(|| {
+            m.calls("answerCallbackQuery")
+                .iter()
+                .any(|b| b.contains("Only chat admins can use these buttons."))
+        })
+        .await;
+        assert_eq!(m.x_requests().len(), 3, "non-admin presses never reach X");
+
+        // Malformed like callbacks are rejected without touching X.
+        m.push_callback("lik:abc:nasa", 42, "private", 42, 605);
+        wait_for(|| m.calls("answerCallbackQuery").iter().filter(|b| b.contains("Unknown action.")).count() >= 1).await;
+        assert_eq!(m.x_requests().len(), 3);
+
+        let answers = m.calls("answerCallbackQuery");
+        assert!(answers.iter().all(|b| !b.contains("auth-secret") && !b.contains("csrf-secret")), "cookie values never reach Telegram");
+        for a in &answers {
+            let v: Value = serde_json::from_str(a).unwrap();
+            let text = v["text"].as_str().unwrap_or("");
+            assert!(text.chars().count() <= 200, "callback answer too long: {} chars", text.chars().count());
+        }
+        // No editMessageReplyMarkup was attempted for the failed like on message 603.
+        assert!(m.calls("editMessageReplyMarkup").iter().all(|b| !b.contains("\"message_id\":603")));
 
         token.cancel();
         tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();

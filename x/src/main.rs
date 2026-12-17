@@ -9,7 +9,7 @@ mod self_ping;
 mod telegram;
 #[cfg(test)]
 mod testutil;
-mod x_block;
+mod x_api;
 mod x_browser;
 mod x_source;
 

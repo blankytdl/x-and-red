@@ -60,7 +60,7 @@ See `.env.example` for everything with defaults. The important ones:
 | Variable | Meaning |
 |---|---|
 | `TELEGRAM_BOT_TOKEN`, `DEFAULT_CHAT_ID` | Required |
-| `FOR_YOU`, `X_AUTH_TOKEN`, `X_CT0` | Enable the For you feed and give it the login cookies (the same cookies also let admin `/block`/`/unblock` act on your real X account) |
+| `FOR_YOU`, `X_AUTH_TOKEN`, `X_CT0` | Enable the For you feed and give it the login cookies (the same cookies also let admin `/block`/`/unblock` and the post buttons act on your real X account) |
 | `FOR_YOU_CHAT_ID` | Send For you posts to a different channel |
 | `FOR_YOU_MAX_NEW` | Max For-you posts examined per cycle (default 40); posts waiting for `MIN_LIKES` don't count |
 | `X_ACCOUNTS` | `NASA,SpaceX,esa=@otherchannel` |
@@ -69,15 +69,15 @@ See `.env.example` for everything with defaults. The important ones:
 | `POLL_INTERVAL_SECS` | Default 300, or 600 when `FOR_YOU=true` (minimum 60) |
 | `BROWSER_KIND`, `BROWSER_BIN` | `lightpanda` (default) or `chromium` |
 | `GITHUB_TOKEN`, `GITHUB_REPO`, `GITHUB_STATE_BRANCH` | Durable state backup (recommended on Render Free) |
-| `ADMIN_CODE` | Telegram admin commands and the post block button: leave empty for a random 6-word password on each start (printed in the host log), set a fixed code, or `off` to disable |
+| `ADMIN_CODE` | Telegram admin commands and the post buttons: leave empty for a random 6-word password on each start (printed in the host log), set a fixed code, or `off` to disable |
 
-## Blocking X users (admin code)
+## Blocking X users and liking posts (admin code)
 Leave `ADMIN_CODE` empty (the default in `.env.example`, `docs/x.env.example.orig` and `x/render.yaml`) and
 the X engine generates a random 6-word password on every start, with the words joined by hyphens. It is
 printed to the host log at startup as `admin_code=<word>-<word>-<word>-<word>-<word>-<word> admin commands
 enabled: ...` (in the X engine log and console; the launcher also announces it). Send that password as CODE,
 for example `/block @user <password>`. Set `ADMIN_CODE` to your own value for a fixed code instead, or set
-`ADMIN_CODE=off` to disable admin commands and the post block button. A restart generates a new random
+`ADMIN_CODE=off` to disable admin commands and the post buttons. A restart generates a new random
 password. The bot listens for **private messages** to the bot (not channel/group posts: the code would be
 visible there). Commands:
 
@@ -88,26 +88,31 @@ visible there). Commands:
 | `/blocked CODE` | List blocked X users |
 | `/help` | Show the command list |
 
-Forwarded X posts also get an inline `🚫 Block @handle` button under them when `ADMIN_CODE` is set.
-Pressing it blocks that post's author. In a private chat with the bot the owner may press it; in
-groups and channels only chat admins/creator may (checked with `getChatMember`), and everyone else
-gets an alert. The button changes to `✅ Blocked @handle` after blocking. Telegram albums cannot
-carry inline keyboards, so an album gets the button in a small follow-up message right below it.
+Forwarded X posts also get inline buttons under them when `ADMIN_CODE` is set: `🚫 Block @handle`
+always, and `❤️ Like @handle` when `X_AUTH_TOKEN` and `X_CT0` are set (the button likes the post on
+your real X account; see below). Pressing them works in a private chat with the bot for the owner;
+in groups and channels only chat admins/creator may (checked with `getChatMember`), and everyone
+else gets an alert. The pressed button changes to `✅ Blocked @handle` or `❤️ Liked @handle`,
+keeping the other button as it was. Telegram albums cannot carry inline keyboards, so an album gets
+the buttons in a small follow-up message right below it.
 
-### Blocking on your real X account
+### Blocking and liking on your real X account
 When `X_AUTH_TOKEN` and `X_CT0` are set (the same login cookies as the For you feed; `FOR_YOU` does
-not need to be enabled), `/block`, `/unblock` and the post block button also call X's block API on
-that account: `POST https://api.x.com/1.1/blocks/create.json` and `destroy.json` with the session
-cookies and X's web bearer token. The bot's own block list is always updated first so forwarding
-stops even if X fails. The reply tells you what happened on X, for example
-`Blocked @user on X and in the bot.`; when X rejects the request (expired cookies, CSRF mismatch,
-unknown user, rate limit) the reply says `... but the X block failed: ...`, the bot log has a
-warning, and the local filter stays active. Pressing `/block` again retries the X block, and
-`/unblock` also clears an X block the bot did not make. Leave both cookies empty to keep blocking
-local to the bot; setting only one of them is a startup error. `X_API_BASE` (default
-`https://api.x.com`) and `X_BEARER_TOKEN` are optional overrides in case X changes its endpoint or
-web bearer token. Blocking through a logged-in session uses X's private web API, which is against
-X's terms and can get the account limited or suspended: use a spare account, not your main one.
+not need to be enabled), `/block`, `/unblock` and the post buttons act on that account:
+`POST https://api.x.com/1.1/blocks/create.json`, `blocks/destroy.json` and
+`favorites/create.json` with the session cookies and X's web bearer token. The bot's own block list
+is always updated first so forwarding stops even if X fails. The reply tells you what happened on X,
+for example `Blocked @user on X and in the bot.`, or for a Like press the callback answer says
+`Liked @user on X`; when X rejects the request (expired cookies, CSRF mismatch, unknown user or post,
+rate limit) the reply says `... but the X block failed: ...` (or `Could not like @user on X: ...`),
+the bot log has a warning, and the local filter stays active. Pressing `/block` again retries the X
+block, pressing a `❤️ Liked` button again is harmless (X's "already liked" code 139 counts as
+success), and `/unblock` also clears an X block the bot did not make. Leave both cookies empty to
+keep blocking local to the bot and hide the Like button; setting only one of them is a startup error.
+`X_API_BASE` (default `https://api.x.com`) and `X_BEARER_TOKEN` are optional overrides in case X
+changes its endpoint or web bearer token. Using a logged-in session this way relies on X's private
+web API, which is against X's terms and can get the account limited or suspended: use a spare
+account, not your main one.
 
 Several users can be given at once: `/block @a,@b CODE` (the code may come before or after the
 usernames). Usernames are case-insensitive and `@` is optional. A wrong code is rejected and never

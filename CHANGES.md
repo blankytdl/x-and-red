@@ -1,5 +1,12 @@
 # Changes in this build
 
+## X engine: Like button for your real X account
+- Forwarded X posts now get an inline `❤️ Like @handle` button next to `🚫 Block @handle` when `X_AUTH_TOKEN` and `X_CT0` are set (the same login cookies as the For you feed; `FOR_YOU` does not need to be enabled). Without the cookies the Like button is not shown and blocking stays local as before.
+- Pressing Like calls `POST https://api.x.com/1.1/favorites/create.json` with the post's status id and the same session cookies, `ct0` CSRF header and public web bearer token as blocking. The callback answer says `Liked @user on X` and the button changes to `❤️ Liked @handle` while keeping the rest of the keyboard (e.g. a `✅ Blocked @handle` label) intact. X's "already favorited" code 139 counts as success, so pressing again is harmless.
+- Only the owner in a private chat with the bot or chat admins/creator in groups/channels can press the buttons; everyone else gets an alert and no X call is made. Liking never changes the bot's block list. Failures (expired cookies, CSRF mismatch, deleted/private post, rate limit) are reported briefly as `Could not like @user on X: ...` and logged as warnings, without leaking cookies or bearer tokens.
+- Albums get both buttons in the follow-up message below them ("Block or like posts from @handle?"). The X account client moved to `x/src/x_api.rs` (`XAccount`) and now serves blocks, unblocks and likes; the shared cookie config is `XAccountSettings`. New tests cover button markup, like success/already-liked/failure callbacks, chat-admin permissions, malformed callbacks and keyboard preservation.
+- Tests: X 95 passed, 0 failed.
+
 ## X engine: block users on your real X account too
 - Admin `/block`, `/unblock` and the `🚫 Block @handle` post button now also block/unblock the user on the real X account behind `X_AUTH_TOKEN` and `X_CT0` (the same login cookies as the For you feed; `FOR_YOU` does not need to be enabled).
 - X calls use `POST https://api.x.com/1.1/blocks/create.json` and `destroy.json` with the session cookies, `ct0` as `x-csrf-token`, and X's public web bearer token (`X_API_BASE` / `X_BEARER_TOKEN` are optional overrides for tests or if X rotates it). Cookie and bearer values are never logged or sent to Telegram.

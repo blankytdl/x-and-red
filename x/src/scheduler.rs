@@ -872,6 +872,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn like_button_is_attached_when_x_account_is_linked() {
+        let mut e = env(
+            "likebtn",
+            &[
+                ("ADMIN_CODE", "s3cret-code"),
+                ("MEDIA_ONLY", "false"),
+                ("X_AUTH_TOKEN", "auth"),
+                ("X_CT0", "csrf"),
+            ],
+        )
+        .await;
+        let (old, p_photo, p_text, p_album) = (snow(5000, 1), snow(300, 2), snow(200, 3), snow(100, 4));
+        seed(&mut e, "nasa", &old).await;
+        let m = e.m.clone();
+        for n in ["a.jpg", "b.jpg", "c.jpg"] {
+            photo(&m, n);
+        }
+        m.set_fx(&p_photo, 200, FxSpec::new("nasa", "single photo").photo("a.jpg").json(m.port));
+        m.set_fx(&p_text, 200, FxSpec::new("nasa", "text post").json(m.port));
+        m.set_fx(&p_album, 200, FxSpec::new("nasa", "album post").photo("a.jpg").photo("b.jpg").photo("c.jpg").json(m.port));
+        m.set_feed(
+            "feedA/nasa",
+            200,
+            rss(&[("nasa", &p_album, "t"), ("nasa", &p_text, "t"), ("nasa", &p_photo, "t"), ("nasa", &old, "o")]),
+        );
+        e.sched.cycle().await;
+
+        let like_photo = format!("lik:{p_photo}:nasa");
+        let like_text = format!("lik:{p_text}:nasa");
+        let like_album = format!("lik:{p_album}:nasa");
+        let photos = m.calls("sendPhoto");
+        assert_eq!(photos.len(), 1);
+        assert!(
+            photos[0].contains("inline_keyboard")
+                && photos[0].contains(&like_photo)
+                && photos[0].contains("Like @nasa")
+                && photos[0].contains("blk:nasa"),
+            "{}",
+            photos[0]
+        );
+        let msgs = m.calls("sendMessage");
+        assert_eq!(msgs.len(), 2, "text post + album follow-up: {msgs:?}");
+        assert!(msgs.iter().any(|b| b.contains("text post") && b.contains(&like_text) && b.contains("blk:nasa")));
+        assert!(msgs.iter().any(|b| {
+            b.contains("Block or like posts from @nasa?")
+                && b.contains(&like_album)
+                && b.contains("blk:nasa")
+                && b.contains("inline_keyboard")
+        }));
+        let _ = std::fs::remove_file(&e.state);
+    }
+
+    #[tokio::test]
     async fn backlog_on_first_run_when_requested() {
         let mut e = env("backlog", &[("SEND_BACKLOG_ON_FIRST_RUN", "true")]).await;
         let p = snow(100, 1);

@@ -133,10 +133,11 @@ pub struct ForYou {
     pub browser: BrowserSettings,
 }
 
-/// Settings for blocking/unblocking users on the real X account behind `X_AUTH_TOKEN`/`X_CT0`.
+/// Settings for actions on the real X account behind `X_AUTH_TOKEN`/`X_CT0`: blocking/unblocking
+/// users and liking posts.
 /// Deliberately no `Debug` derive: holds the X login cookies.
 #[derive(Clone)]
-pub struct XBlockSettings {
+pub struct XAccountSettings {
     pub api_base: String,
     pub auth_token: String,
     pub ct0: String,
@@ -178,8 +179,8 @@ pub struct Config {
     pub seen_cap: usize,
     /// Code that authorises Telegram admin commands (block/unblock users). Empty env = random six-word code.
     pub admin_code: Option<String>,
-    /// X login cookies for real account block/unblock, when both `X_AUTH_TOKEN` and `X_CT0` are set.
-    pub x_block: Option<XBlockSettings>,
+    /// X login cookies for real account block/unblock and likes, when both `X_AUTH_TOKEN` and `X_CT0` are set.
+    pub x_account: Option<XAccountSettings>,
 }
 
 type Get<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -275,13 +276,13 @@ fn browser_settings(get: Get) -> Result<BrowserSettings> {
     })
 }
 
-/// Parses the X login cookies for real account block/unblock. Optional: both cookies or neither.
-fn x_block_settings(get: Get) -> Result<Option<XBlockSettings>> {
+/// Parses the X login cookies for real account block/unblock and likes. Optional: both cookies or neither.
+fn x_account_settings(get: Get) -> Result<Option<XAccountSettings>> {
     let nonempty = |key: &str| get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let (auth, ct0) = match (nonempty("X_AUTH_TOKEN"), nonempty("X_CT0")) {
         (None, None) => return Ok(None),
         (Some(a), Some(c)) => (a, c),
-        _ => bail!("X_AUTH_TOKEN and X_CT0 must be set together (both or neither) so the bot can block users on your X account"),
+        _ => bail!("X_AUTH_TOKEN and X_CT0 must be set together (both or neither) so the bot can block users and like posts on your X account"),
     };
     let api_base = s(get, "X_API_BASE", "https://api.x.com").trim_end_matches('/').to_string();
     if !(api_base.starts_with("https://") || api_base.starts_with("http://")) {
@@ -291,7 +292,7 @@ fn x_block_settings(get: Get) -> Result<Option<XBlockSettings>> {
     if bearer.chars().any(|c| c.is_whitespace()) {
         bail!("X_BEARER_TOKEN must not contain spaces");
     }
-    Ok(Some(XBlockSettings {
+    Ok(Some(XAccountSettings {
         api_base,
         auth_token: cookie_value(&auth, "auth_token")?,
         ct0: cookie_value(&ct0, "ct0")?,
@@ -337,7 +338,7 @@ impl Config {
         } else {
             None
         };
-        let x_block = x_block_settings(get)?;
+        let x_account = x_account_settings(get)?;
         if require_accounts && accounts.is_empty() && for_you.is_none() {
             bail!("nothing to forward: set X_ACCOUNTS=nasa,spacex (and DEFAULT_CHAT_ID=@yourchannel) and/or FOR_YOU=true");
         }
@@ -433,7 +434,7 @@ impl Config {
                     }
                 }
             },
-            x_block,
+            x_account,
         })
     }
 }
@@ -588,17 +589,17 @@ mod tests {
     }
 
     #[test]
-    fn x_block_settings_are_optional_and_use_the_login_cookies() {
+    fn x_account_settings_are_optional_and_use_the_login_cookies() {
         let base = [("TELEGRAM_BOT_TOKEN", "x"), ("DEFAULT_CHAT_ID", "@c"), ("X_ACCOUNTS", "nasa")];
         let with = |extra: &[(&'static str, &'static str)]| {
             let mut v = base.to_vec();
             v.extend_from_slice(extra);
             cfg(&v, true)
         };
-        // No cookies: local-only blocking still works.
+        // No cookies: local-only blocking still works, and forwarded posts get no Like button.
         let c = with(&[]).unwrap();
-        assert!(c.x_block.is_none() && c.for_you.is_none());
-        assert!(with(&[("X_AUTH_TOKEN", "   "), ("X_CT0", "")]).unwrap().x_block.is_none());
+        assert!(c.x_account.is_none() && c.for_you.is_none());
+        assert!(with(&[("X_AUTH_TOKEN", "   "), ("X_CT0", "")]).unwrap().x_account.is_none());
         // Half-configured cookies are rejected instead of silently ignoring them.
         assert!(with(&[("X_AUTH_TOKEN", "abc")]).is_err());
         assert!(with(&[("X_CT0", "abc")]).is_err());
@@ -608,7 +609,7 @@ mod tests {
 
         // Works without FOR_YOU, parses cookie values with or without the name=/; wrapper.
         let c = with(&[("X_AUTH_TOKEN", " auth_token=abc123; "), ("X_CT0", "ct0=def456")]).unwrap();
-        let x = c.x_block.as_ref().unwrap();
+        let x = c.x_account.as_ref().unwrap();
         assert_eq!((x.auth_token.as_str(), x.ct0.as_str()), ("abc123", "def456"));
         assert_eq!(x.api_base, "https://api.x.com");
         assert!(x.bearer.starts_with("AAAAAAAAAAAAAAAAAAAAANRILg"), "web bearer default");
@@ -622,7 +623,7 @@ mod tests {
             ("X_BEARER_TOKEN", "custom-bearer"),
         ])
         .unwrap();
-        let x = c.x_block.as_ref().unwrap();
+        let x = c.x_account.as_ref().unwrap();
         assert_eq!(x.api_base, "http://127.0.0.1:1234");
         assert_eq!(x.bearer, "custom-bearer");
 

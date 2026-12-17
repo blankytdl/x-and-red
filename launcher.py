@@ -293,7 +293,7 @@ def make_plan():
             if for_you and not (e.get("X_AUTH_TOKEN", "").strip() and e.get("X_CT0", "").strip()):
                 plan.errors.append("FOR_YOU=true needs both X_AUTH_TOKEN and X_CT0 (cookie values from x.com).")
             if bool(e.get("X_AUTH_TOKEN", "").strip()) != bool(e.get("X_CT0", "").strip()):
-                plan.errors.append("X account blocking needs both X_AUTH_TOKEN and X_CT0 (or leave both empty to only block inside the bot).")
+                plan.errors.append("X account actions (block/like) need both X_AUTH_TOKEN and X_CT0 (or leave both empty to only block inside the bot).")
             plan.engines.append(Engine("x", exe, e, check_args=["check"], log_file=log_dir / "x.log"))
             plan.x_entries = x_accts
 

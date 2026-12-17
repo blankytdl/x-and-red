@@ -58,9 +58,9 @@ pub struct Mock {
     pub tg_updates: Mutex<Vec<Value>>,
     /// Status returned by getChatMember, keyed "<chat_id>:<user_id>" (default "member").
     pub tg_member_status: Mutex<HashMap<String, String>>,
-    /// Requests received by the fake X block API (POST /1.1/blocks/create.json / destroy.json).
+    /// Requests received by the fake X API (POST /1.1/blocks/* and /1.1/favorites/create.json).
     pub x_api_requests: Mutex<Vec<XApiRequest>>,
-    /// path -> (status, JSON body) returned by the fake X block API (default 200 {"id_str":"1"}).
+    /// path -> (status, JSON body) returned by the fake X API (default 200 {"id_str":"1"}).
     pub x_api_responses: Mutex<HashMap<String, (u16, Value)>>,
 }
 
@@ -90,26 +90,43 @@ impl Mock {
         self.fx.lock().unwrap().insert(id.to_string(), (status, body));
     }
     /// Queues a private-chat text message update for the fake Telegram getUpdates endpoint.
-    pub fn push_update(&self, text: &str, chat_id: i64) {        let mut q = self.tg_updates.lock().unwrap();
+    pub fn push_update(&self, text: &str, chat_id: i64) {
+        let mut q = self.tg_updates.lock().unwrap();
         let id = q.iter().filter_map(|u| u["update_id"].as_i64()).max().unwrap_or(0) + 1;
         q.push(json!({
             "update_id": id,
             "message": {"message_id": id, "chat": {"id": chat_id, "type": "private"}, "text": text}
         }));
     }
-    /// Queues a press of an inline "Block @user" button as seen in a chat message.
+    /// Queues a press of an inline "Block @user" or "Like @user" button as seen in a chat message.
     pub fn push_callback(&self, data: &str, chat_id: i64, chat_type: &str, user_id: i64, message_id: i64) {
+        self.push_callback_markup(data, chat_id, chat_type, user_id, message_id, None);
+    }
+    /// Like `push_callback`, but the message carries the current inline keyboard like Telegram does.
+    pub fn push_callback_markup(
+        &self,
+        data: &str,
+        chat_id: i64,
+        chat_type: &str,
+        user_id: i64,
+        message_id: i64,
+        reply_markup: Option<Value>,
+    ) {
         let mut q = self.tg_updates.lock().unwrap();
         let id = q.iter().filter_map(|u| u["update_id"].as_i64()).max().unwrap_or(0) + 1;
+        let mut message = json!({
+            "message_id": message_id,
+            "chat": {"id": chat_id, "type": chat_type}
+        });
+        if let Some(m) = reply_markup {
+            message["reply_markup"] = m;
+        }
         q.push(json!({
             "update_id": id,
             "callback_query": {
                 "id": format!("cq{id}"),
                 "from": {"id": user_id, "is_bot": false, "first_name": "Admin"},
-                "message": {
-                    "message_id": message_id,
-                    "chat": {"id": chat_id, "type": chat_type}
-                },
+                "message": message,
                 "data": data
             }
         }));
@@ -119,10 +136,11 @@ impl Mock {
     }
     /// Overrides the response of the fake X block API for an action ("create" or "destroy").
     pub fn set_x_response(&self, action: &str, status: u16, body: Value) {
-        self.x_api_responses
-            .lock()
-            .unwrap()
-            .insert(format!("/1.1/blocks/{action}.json"), (status, body));
+        self.set_x_response_path(&format!("/1.1/blocks/{action}.json"), status, body);
+    }
+    /// Overrides the response of any fake X API path (e.g. "/1.1/favorites/create.json").
+    pub fn set_x_response_path(&self, path: &str, status: u16, body: Value) {
+        self.x_api_responses.lock().unwrap().insert(path.to_string(), (status, body));
     }
     pub fn x_requests(&self) -> Vec<XApiRequest> {
         self.x_api_requests.lock().unwrap().clone()
@@ -163,7 +181,7 @@ async fn handler(State(m): State<Arc<Mock>>, method: Method, uri: Uri, headers: 
             let html = m.pages.lock().unwrap().get(&format!("/{page}")).cloned().unwrap_or_default();
             reply(200, "text/html; charset=utf-8", html.into_bytes())
         }
-        ["1.1", "blocks", "create.json"] | ["1.1", "blocks", "destroy.json"] => {
+        ["1.1", "blocks", "create.json"] | ["1.1", "blocks", "destroy.json"] | ["1.1", "favorites", "create.json"] => {
             let h = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
             let key = format!("/{}", seg.join("/"));
             m.x_api_requests.lock().unwrap().push(XApiRequest {

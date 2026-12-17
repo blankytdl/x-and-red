@@ -29,6 +29,11 @@ pub fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// X status ids are numeric snowflakes (19-20 digits today); anything else cannot be liked by id.
+fn is_status_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn esc_len(c: char) -> usize {
     match c {
         '&' => 5,
@@ -241,25 +246,33 @@ impl Deliverer {
         self.tg.send_file_markup(chat, kind, path, cap, false, markup.cloned()).await
     }
 
-    /// Inline "Block @user" button under a forwarded post (only when admin commands are enabled).
-    fn block_markup(&self, handle: &str) -> Option<Value> {
+    /// Inline buttons under a forwarded post (only when admin commands are enabled):
+    /// "🚫 Block @user" always, plus "❤️ Like @user" when X login cookies are configured and the
+    /// post has a numeric status id X can favorite.
+    fn action_markup(&self, handle: &str, post_id: &str) -> Option<Value> {
         self.cfg.admin_code.as_ref()?;
         let h = handle.trim().trim_start_matches('@');
         if h.is_empty() || h.len() > 15 || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return None;
         }
         let h = h.to_ascii_lowercase();
-        Some(json!({
-            "inline_keyboard": [[{
-                "text": format!("🚫 Block @{h}"),
-                "callback_data": format!("blk:{h}")
-            }]]
-        }))
+        let mut row = Vec::new();
+        if self.cfg.x_account.is_some() && is_status_id(post_id) {
+            row.push(json!({
+                "text": format!("❤️ Like @{h}"),
+                "callback_data": format!("lik:{post_id}:{h}")
+            }));
+        }
+        row.push(json!({
+            "text": format!("🚫 Block @{h}"),
+            "callback_data": format!("blk:{h}")
+        }));
+        Some(json!({ "inline_keyboard": [row] }))
     }
 
     /// Sends one post. An `Err` means nothing (or nothing important) was sent, so it is safe to retry.
     pub async fn deliver(&self, chat: &str, p: &Post) -> Result<()> {
-        let markup = self.block_markup(&p.handle);
+        let markup = self.action_markup(&p.handle, &p.id);
         if !p.has_media() {
             let msgs = render_text(p);
             let last = msgs.len().saturating_sub(1);
@@ -333,11 +346,23 @@ impl Deliverer {
         self.pace_n(chat, paths.len() as u32).await;
         match self.tg.send_media_group(chat, &paths, cap, false).await {
             Ok(()) => {
-                // Telegram albums have no inline keyboard: put the block button in a compact message below.
+                // Telegram albums have no inline keyboard: put the action buttons in a compact message below.
                 if let Some(m) = markup {
-                    let handle = m["inline_keyboard"][0][0]["callback_data"].as_str().unwrap_or("").trim_start_matches("blk:");
-                    if let Err(e) = self.msg_markup(chat, &format!("Block posts from @{}?", esc(handle)), Some(m)).await {
-                        warn!("album block button failed after the album was sent: {e:#}");
+                    let buttons = m["inline_keyboard"][0].as_array().cloned().unwrap_or_default();
+                    let handle = buttons
+                        .iter()
+                        .find_map(|b| b["callback_data"].as_str().and_then(|d| d.strip_prefix("blk:")))
+                        .unwrap_or("");
+                    let has_like = buttons
+                        .iter()
+                        .any(|b| b["callback_data"].as_str().is_some_and(|d| d.starts_with("lik:")));
+                    let question = if has_like {
+                        format!("Block or like posts from @{}?", esc(handle))
+                    } else {
+                        format!("Block posts from @{}?", esc(handle))
+                    };
+                    if let Err(e) = self.msg_markup(chat, &question, Some(m)).await {
+                        warn!("album action buttons failed after the album was sent: {e:#}");
                     }
                 }
                 Ok(())

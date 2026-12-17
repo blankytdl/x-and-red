@@ -21,8 +21,9 @@ services:
       - key: X_ACCOUNTS
         sync: false
       # "For you" feed through the headless browser (set FOR_YOU=true and fill both cookies).
-      # The cookies are also used by admin /block and /unblock (and the block button) to block/unblock
-      # users on that real X account; leave both empty to only block inside the bot.
+      # The cookies are also used by admin /block and /unblock (and the post buttons) to block/unblock
+      # users and like posts on that real X account; leave both empty to only block inside the bot
+      # (the Like button is then not shown).
       - key: FOR_YOU
         value: "false"
       - key: X_AUTH_TOKEN
@@ -30,8 +31,9 @@ services:
       - key: X_CT0
         sync: false
       # Leave empty to generate a random 6-word ADMIN_CODE on each start (printed in the X log).
-      # Set a fixed value for your own code, or "off" to disable admin commands and the block button.
-      # With the X cookies above set, /block and the button also block the author on your real X account.
+      # Set a fixed value for your own code, or "off" to disable admin commands and the post buttons.
+      # With the X cookies above set, /block and the block button block the author on your real X
+      # account, and the Like button likes the forwarded post there.
       - key: ADMIN_CODE
         value: ""
       # Free sources (Nitter-style RSS instances, tried in order)
